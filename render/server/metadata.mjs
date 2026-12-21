@@ -1,16 +1,19 @@
 // `scope` is 'latest' (idx_is_latest) or 'all' (a label scan, seconds on millions of versions). A generate-metadata
 // run may be in progress, so any property can be null; the meta_* markers are what "scanned" means.
 import neo4j from 'neo4j-driver';
-import { crateNameScope, hasWildcard, wildcardRegex } from './match.mjs';
+import { hasWildcard, versionSource, wildcardRegex } from './match.mjs';
+import { HISTORY_LIMIT } from './unsafe.mjs';
 
 const scopeClause = (scope) => (scope === 'all' ? 'true' : 'v.latest = true');
 const tri = (expr, value) => `($${value} = 'any' OR ($${value} = 'yes' AND ${expr}) OR ($${value} = 'no' AND NOT ${expr}))`;
 
 const SEMVER_ORDER = `ORDER BY v.semver_major, v.semver_minor, v.semver_patch, coalesce(v.semver_pre, '') = '', v.version`;
 
-const page = (rows, limit) => {
+const NEWEST_VERSIONS = `WITH v ORDER BY v.semver_major DESC, v.semver_minor DESC, v.semver_patch DESC, coalesce(v.semver_pre, '') = '' DESC, v.version DESC LIMIT ${HISTORY_LIMIT}`;
+
+const page = (rows, limit, pool = null) => {
   const hasMore = rows.length > limit;
-  return { rows: hasMore ? rows.slice(0, limit) : rows, hasMore };
+  return { rows: hasMore ? rows.slice(0, limit) : rows, hasMore, pool };
 };
 
 export const BUILD_SORTS = {
@@ -66,30 +69,29 @@ export const buildLinks = async (read, scope, limit) =>
     { limit: neo4j.int(limit) },
   );
 
-export const buildTop = async (read, { scope, sort, desc, q, links, link, custom, minLines, limit, offset }) => {
-  const ns = await crateNameScope(read, neo4j.int, q);
+export const buildTop = async (read, { scope, pool, names, sort, desc, q, links, link, custom, minLines, limit, offset }) => {
   const order = BUILD_SORTS[sort] ?? BUILD_SORTS.lines;
   // An exact `link` name is served by idx_version_links; a `*` / `?` pattern and no link use idx_has_build_script.
   const linkPattern = link && hasWildcard(link);
+  // An exact link already narrows the scan to a few versions, so it is not limited to the pool.
+  const src = await versionSource(read, neo4j.int, { q, scope, pool: link && !linkPattern ? null : pool, names });
   const linkClause = !link ? '' : linkPattern ? 'v.links =~ $linkRe AND ' : 'v.links = $link AND ';
   const rows = await read(
-    `${ns.match}
-     WHERE ${linkClause}v.has_build_script = true AND ${scopeClause(scope)}
+    `${src.from} ${linkClause}v.has_build_script = true
        AND v.meta_build IS NOT NULL
-       AND ${ns.filter}
        AND ${tri('v.links IS NOT NULL', 'links')}
        AND ${tri("v.build_script <> 'build.rs'", 'custom')}
        AND coalesce(v.build_script_lines, 0) >= $minLines
      WITH v ORDER BY ${order} ${desc ? 'DESC' : 'ASC'}, v.name, v.version
      SKIP $offset LIMIT $limit
      ${BUILD_ROW}`,
-    { ...ns.params, links, link, linkRe: linkPattern ? wildcardRegex(link) : null, custom, minLines: neo4j.int(minLines), offset: neo4j.int(offset), limit: neo4j.int(limit + 1) },
+    { ...src.params, links, link, linkRe: linkPattern ? wildcardRegex(link) : null, custom, minLines: neo4j.int(minLines), offset: neo4j.int(offset), limit: neo4j.int(limit + 1) },
   );
-  return page(rows, limit);
+  return page(rows, limit, src.pool);
 };
 
 export const buildCrate = async (read, name) =>
-  read(`MATCH (:Crate {name: $name})-[:VERSION_OF]->(v:Version) WITH v ${SEMVER_ORDER} ${BUILD_ROW}`, { name });
+  read(`MATCH (:Crate {name: $name})-[:VERSION_OF]->(v:Version) ${NEWEST_VERSIONS} WITH v ${SEMVER_ORDER} ${BUILD_ROW}`, { name });
 
 export const NATIVE_SORTS = {
   lines: 'v.native_lines',
@@ -151,13 +153,11 @@ export const nativeStats = async (read, scope) => {
   return { scope, ...coverage[0], ...rows[0], langs, dirs };
 };
 
-export const nativeTop = async (read, { scope, sort, desc, q, vendored, prebuilt, lang, minLines, limit, offset }) => {
-  const ns = await crateNameScope(read, neo4j.int, q);
+export const nativeTop = async (read, { scope, pool, names, sort, desc, q, vendored, prebuilt, lang, minLines, limit, offset }) => {
+  const src = await versionSource(read, neo4j.int, { q, scope, pool, names });
   const order = NATIVE_SORTS[sort] ?? NATIVE_SORTS.lines;
   const rows = await read(
-    `${ns.match}
-     WHERE v.has_native_code = true AND ${scopeClause(scope)}
-       AND ${ns.filter}
+    `${src.from} v.has_native_code = true
        AND ${tri('v.vendored_native = true', 'vendored')}
        AND ${tri('v.native_prebuilt_files > 0', 'prebuilt')}
        AND ($lang = '' OR $lang IN coalesce(v.native_langs, []))
@@ -165,13 +165,13 @@ export const nativeTop = async (read, { scope, sort, desc, q, vendored, prebuilt
      WITH v ORDER BY ${order} ${desc ? 'DESC' : 'ASC'}, v.name, v.version
      SKIP $offset LIMIT $limit
      ${NATIVE_ROW}`,
-    { ...ns.params, vendored, prebuilt, lang, minLines: neo4j.int(minLines), offset: neo4j.int(offset), limit: neo4j.int(limit + 1) },
+    { ...src.params, vendored, prebuilt, lang, minLines: neo4j.int(minLines), offset: neo4j.int(offset), limit: neo4j.int(limit + 1) },
   );
-  return page(rows, limit);
+  return page(rows, limit, src.pool);
 };
 
 export const nativeCrate = async (read, name) =>
-  read(`MATCH (:Crate {name: $name})-[:VERSION_OF]->(v:Version) WITH v ${SEMVER_ORDER} ${NATIVE_ROW}`, { name });
+  read(`MATCH (:Crate {name: $name})-[:VERSION_OF]->(v:Version) ${NEWEST_VERSIONS} WITH v ${SEMVER_ORDER} ${NATIVE_ROW}`, { name });
 
 export const DIFF_SORTS = {
   churn: 'churn',
@@ -224,16 +224,13 @@ export const diffStats = async (read, scope) => {
 };
 
 // Sorting by `added` is index-backed (idx_diff_lines_added); the computed sorts walk every scanned version in scope.
-export const diffTop = async (read, { scope, sort, desc, q, firsts, approximate, minChurn, limit, offset }) => {
-  const ns = await crateNameScope(read, neo4j.int, q);
+export const diffTop = async (read, { scope, pool, names, sort, desc, q, firsts, approximate, minChurn, limit, offset }) => {
+  const src = await versionSource(read, neo4j.int, { q, scope, pool, names });
   const order = DIFF_SORTS[sort] ?? DIFF_SORTS.churn;
   const firstsClause = firsts === 'include' ? 'true' : firsts === 'only' ? 'v.diff_base IS NULL' : 'v.diff_base IS NOT NULL';
   const rows = await read(
-    `${ns.match}
-     WHERE ${scopeClause(scope)}
-       AND v.meta_diff IS NOT NULL
+    `${src.from} v.meta_diff IS NOT NULL
        AND ${firstsClause}
-       AND ${ns.filter}
        AND ${tri('v.diff_approximate = true', 'approximate')}
      ${DIFF_DERIVED}
      WHERE churn >= $minChurn
@@ -241,13 +238,13 @@ export const diffTop = async (read, { scope, sort, desc, q, firsts, approximate,
      ORDER BY ${order} ${desc ? 'DESC' : 'ASC'}, v.name, v.version
      SKIP $offset LIMIT $limit
      ${DIFF_ROW}`,
-    { ...ns.params, approximate, minChurn: neo4j.int(minChurn), offset: neo4j.int(offset), limit: neo4j.int(limit + 1) },
+    { ...src.params, approximate, minChurn: neo4j.int(minChurn), offset: neo4j.int(offset), limit: neo4j.int(limit + 1) },
   );
-  return page(rows, limit);
+  return page(rows, limit, src.pool);
 };
 
 export const diffCrate = async (read, name) =>
-  read(`MATCH (:Crate {name: $name})-[:VERSION_OF]->(v:Version) ${DIFF_DERIVED} ${SEMVER_ORDER} ${DIFF_ROW}`, { name });
+  read(`MATCH (:Crate {name: $name})-[:VERSION_OF]->(v:Version) ${NEWEST_VERSIONS} ${DIFF_DERIVED} ${SEMVER_ORDER} ${DIFF_ROW}`, { name });
 
 // `files` is null when the diff job has not run on the version yet.
 export const diffVersion = async (read, { crate, version }) => {

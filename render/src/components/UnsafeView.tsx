@@ -1,5 +1,5 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
-import { freshness } from './meta';
+import { Fragment, useEffect, useMemo, useState } from 'react';
+import { freshness, LoadMore, PoolSelect, poolNote, RowsSelect, ScopeSelect, useLeaderboard, versionCount } from './meta';
 import {
   api,
   ApiError,
@@ -88,7 +88,7 @@ function CrateHistory({ name, versions, onPick }: { name: string; versions: Unsa
   return (
     <div className="unsafe-history">
       <div className="unsafe-history-head">
-        <b>{name}</b> across {versions.length.toLocaleString()} version{versions.length === 1 ? '' : 's'}
+        <b>{name}</b> across {versionCount(versions.length)}
         <span className="muted"> · {scanned.length.toLocaleString()} scanned · bar height = unsafe total, colour = category mix</span>
       </div>
       <div className="unsafe-bars" style={{ gridTemplateColumns: `repeat(${versions.length}, minmax(6px, 1fr))` }}>
@@ -132,9 +132,9 @@ function DepsPanel({ result, onOpenCrate }: { result: UnsafeDepsResult; onOpenCr
   return (
     <div className="unsafe-deps">
       <div className="unsafe-history-head">
-        <b>{result.crate}@{result.version}</b> pulls in <b>{fmt(s.total)}</b> unsafe items through{' '}
+        <b>{result.crate}@{result.version}</b> pulls in {result.truncated ? 'at least ' : ''}<b>{fmt(s.total)}</b> unsafe items through{' '}
         <b>{fmt(s.crates)}</b> dependencies ({result.depth} hop{result.depth === 1 ? '' : 's'}, dev-dependencies skipped,
-        each at its latest version)
+        each at its latest version{result.truncated ? '; stopped at the crate limit, lower the depth for exact sums' : ''})
         <span className="muted">
           {' '}
           · {fmt(s.scanned)} scanned · {fmt(s.forbids)} forbid unsafe · {fmt(s.buildScripts)} with build scripts ·{' '}
@@ -176,12 +176,10 @@ export function UnsafeView({ busy, onBusy, onError, onOpenCrate }: Props) {
   const [build, setBuild] = useState<UnsafeTri>('any');
   const [minLines, setMinLines] = useState(0);
   const [minUnsafe, setMinUnsafe] = useState(0);
-  const [limit, setLimit] = useState(100);
+  const [limit, setLimit] = useState(50);
+  const [pool, setPool] = useState('');
 
   const [stats, setStats] = useState<UnsafeStats | null>(null);
-  const [rows, setRows] = useState<UnsafeRow[]>([]);
-  const [hasMore, setHasMore] = useState(false);
-  const [elapsed, setElapsed] = useState(0);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [history, setHistory] = useState<Record<string, UnsafeRow[]>>({});
   const [deps, setDeps] = useState<Record<string, UnsafeDepsResult | 'loading'>>({});
@@ -204,33 +202,12 @@ export function UnsafeView({ busy, onBusy, onError, onOpenCrate }: Props) {
   }, [scope, onError]);
 
   const query = useMemo(
-    () => ({ scope, sort, desc, q: qDebounced, forbids, build, minLines, minUnsafe, limit }),
-    [scope, sort, desc, qDebounced, forbids, build, minLines, minUnsafe, limit],
+    () => ({ scope, pool, sort, desc, q: qDebounced, forbids, build, minLines, minUnsafe, limit }),
+    [scope, pool, sort, desc, qDebounced, forbids, build, minLines, minUnsafe, limit],
   );
 
-  const load = useCallback(
-    async (offset: number) => {
-      onBusy(true);
-      onError(null);
-      try {
-        const r = await api.unsafeTop({ ...query, offset });
-        setRows((prev) => (offset ? [...prev, ...r.rows] : r.rows));
-        setHasMore(r.hasMore);
-        setElapsed(r.meta.elapsedMs);
-      } catch (err) {
-        if (!offset) setRows([]);
-        onError(errorMessage(err));
-      } finally {
-        onBusy(false);
-      }
-    },
-    [query, onBusy, onError],
-  );
-
-  useEffect(() => {
-    setExpanded(null);
-    void load(0);
-  }, [load]);
+  const { rows, hasMore, elapsed, pool: ranked, loadMore } = useLeaderboard<UnsafeRow, typeof query>(api.unsafeTop, query, onBusy, onError);
+  useEffect(() => setExpanded(null), [query]);
 
   const toggleSort = (key: UnsafeSort) => {
     if (key === sort) setDesc((d) => !d);
@@ -345,13 +322,13 @@ export function UnsafeView({ busy, onBusy, onError, onOpenCrate }: Props) {
       </div>
 
       <div className="unsafe-controls">
-        <label className="opt">
-          scope
-          <select value={scope} onChange={(e) => setScope(e.target.value as UnsafeScope)} title="All versions scans every version in the database: slower">
-            <option value="latest">latest versions</option>
-            <option value="all">all versions</option>
-          </select>
-        </label>
+        <ScopeSelect scope={scope} onChange={setScope} />
+        <PoolSelect
+          value={pool}
+          scope={scope}
+          onChange={setPool}
+          indexed={sort === 'total' && desc && !qDebounced && forbids === 'any' && build === 'any' && !minLines}
+        />
         <NameFilter value={q} onChange={setQ} />
         <label className="opt">
           forbid(unsafe_code)
@@ -377,19 +354,10 @@ export function UnsafeView({ busy, onBusy, onError, onOpenCrate }: Props) {
           min unsafe
           <input type="number" min={0} value={minUnsafe} onChange={(e) => setMinUnsafe(Math.max(0, Number(e.target.value) || 0))} className="limit" />
         </label>
-        <label className="opt">
-          rows
-          <select value={limit} onChange={(e) => setLimit(Number(e.target.value))}>
-            {[50, 100, 250, 500, 1000].map((n) => (
-              <option key={n} value={n}>
-                {n}
-              </option>
-            ))}
-          </select>
-        </label>
+        <RowsSelect value={limit} onChange={setLimit} />
         <span className="spacer" />
         <span className="muted small">
-          {rows.length.toLocaleString()} rows{hasMore ? '+' : ''} · {elapsed.toLocaleString()} ms
+          {rows.length.toLocaleString()} rows{hasMore ? '+' : ''} {poolNote(ranked, qDebounced)} · {elapsed.toLocaleString()} ms
         </span>
         <button onClick={copyTsv} disabled={!rows.length} title="Copy the shown rows as tab-separated text">
           Copy TSV
@@ -515,15 +483,9 @@ export function UnsafeView({ busy, onBusy, onError, onOpenCrate }: Props) {
           </tbody>
         </table>
         {rows.length === 0 && !busy && (
-          <p className="muted pad">{stats && stats.scanned === 0 ? 'Nothing scanned yet: run painter count-unsafe.' : 'No versions match the filters.'}</p>
+          <p className="muted pad">{stats && stats.scanned === 0 ? 'Nothing scanned yet: run painter count-unsafe.' : ranked ? `No versions match the filters ${poolNote(ranked, qDebounced)}; widen “among” to look further.` : 'No versions match the filters.'}</p>
         )}
-        {hasMore && (
-          <div className="pad">
-            <button disabled={busy} onClick={() => void load(rows.length)}>
-              Load {limit} more
-            </button>
-          </div>
-        )}
+        <LoadMore hasMore={hasMore} busy={busy} limit={limit} onClick={loadMore} />
       </div>
     </div>
   );

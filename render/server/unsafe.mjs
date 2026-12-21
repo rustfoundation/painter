@@ -1,5 +1,5 @@
 import neo4j from 'neo4j-driver';
-import { crateNameScope } from './match.mjs';
+import { CURRENT_VERSION, versionSource } from './match.mjs';
 
 // `scope` 'latest' is served by idx_is_latest; 'all' is a label scan (seconds on millions of versions).
 
@@ -65,14 +65,11 @@ export const unsafeStats = async (read, scope) => {
 };
 
 // Returns one row more than `limit` when more exist (`hasMore`).
-export const unsafeTop = async (read, { scope, sort, desc, q, forbids, build, minLines, minUnsafe, limit, offset }) => {
-  const ns = await crateNameScope(read, neo4j.int, q);
+export const unsafeTop = async (read, { scope, pool, names, sort, desc, q, forbids, build, minLines, minUnsafe, limit, offset }) => {
+  const src = await versionSource(read, neo4j.int, { q, scope, pool, names });
   const order = SORTS[sort] ?? SORTS.total;
   const rows = await read(
-    `${ns.match}
-     WHERE ${scopeClause(scope)}
-       AND v.unsafe_scanner IS NOT NULL AND v.unsafe_error IS NULL
-       AND ${ns.filter}
+    `${src.from} v.unsafe_scanner IS NOT NULL AND v.unsafe_error IS NULL
        AND ($forbids = 'any' OR ($forbids = 'yes' AND v.forbids_unsafe = true)
             OR ($forbids = 'no' AND coalesce(v.forbids_unsafe, false) = false))
        AND ($build = 'any' OR v.has_build_script = ($build = 'yes'))
@@ -82,24 +79,35 @@ export const unsafeTop = async (read, { scope, sort, desc, q, forbids, build, mi
      ORDER BY ${order} ${desc ? 'DESC' : 'ASC'}, v.name, v.version
      SKIP $offset LIMIT $limit
      ${RETURN_ROW}`,
-    { ...ns.params, forbids, build, minLines: neo4j.int(minLines), minUnsafe: neo4j.int(minUnsafe), offset: neo4j.int(offset), limit: neo4j.int(limit + 1) },
+    { ...src.params, forbids, build, minLines: neo4j.int(minLines), minUnsafe: neo4j.int(minUnsafe), offset: neo4j.int(offset), limit: neo4j.int(limit + 1) },
   );
   const hasMore = rows.length > limit;
-  return { rows: hasMore ? rows.slice(0, limit) : rows, hasMore };
+  return { rows: hasMore ? rows.slice(0, limit) : rows, hasMore, pool: src.pool };
 };
+
+/** Versions in a crate's history strip, newest kept. */
+export const HISTORY_LIMIT = 300;
 
 export const unsafeCrate = async (read, name) =>
   read(
     `MATCH (:Crate {name: $name})-[:VERSION_OF]->(v:Version)
+     WITH v ORDER BY v.semver_major DESC, v.semver_minor DESC, v.semver_patch DESC, coalesce(v.semver_pre, '') = '' DESC, v.version DESC
+     LIMIT $history
      ${DERIVED}
      ORDER BY v.semver_major, v.semver_minor, v.semver_patch, coalesce(v.semver_pre, '') = '', v.version
      ${RETURN_ROW}`,
-    { name },
+    { name, history: neo4j.int(HISTORY_LIMIT) },
   );
 
-// Dev-dependencies are skipped at every hop; optional ones are included.
+/** Crates a dependency roll-up visits before it stops and reports itself truncated. */
+const DEPS_CRATES_MAX = 500;
+
+const SUM_FIELDS = ['total', 'functions', 'exprs', 'impls', 'traits', 'methods', 'lines'];
+
+// Dev-dependencies are skipped at every hop; optional ones are included. Walked a level at a time, visiting
+// each crate once: a variable-length path enumerates every route to it, which explodes with depth.
 export const unsafeDeps = async (read, { crate, version, depth, limit }) => {
-  const hops = Math.min(5, Math.max(1, depth)) - 1;
+  const hops = Math.min(5, Math.max(1, depth));
   const [head] = await read(
     `MATCH (:Crate {name: $crate})-[:VERSION_OF]->(v:Version)
      WHERE ($version IS NULL AND v.latest = true) OR v.version = $version
@@ -107,62 +115,55 @@ export const unsafeDeps = async (read, { crate, version, depth, limit }) => {
     { crate, version },
   );
   if (!head) return null;
-  const rows = await read(
-    `MATCH (:Crate {name: $crate})-[:VERSION_OF]->(root:Version {version: $version})
-     MATCH (root)-[d0:DEPENDS_ON WHERE d0.kind <> 'dev']->(:Crate)
-           ((:Crate)-[:VERSION_OF]->(lv:Version WHERE lv.latest)-[d:DEPENDS_ON WHERE d.kind <> 'dev']->(:Crate)){0,${hops}}
-           (dep:Crate)
-     WITH DISTINCT dep
-     OPTIONAL MATCH (dep)-[:VERSION_OF]->(v:Version) WHERE v.latest = true
-     WITH dep, v
-     WITH count(dep) AS crates,
-          count(v.unsafe_scanner) AS scanned,
-          sum(coalesce(v.unsafe_total, 0)) AS total,
-          sum(coalesce(v.unsafe_functions, 0)) AS functions, sum(coalesce(v.unsafe_exprs, 0)) AS exprs,
-          sum(coalesce(v.unsafe_impls, 0)) AS impls, sum(coalesce(v.unsafe_traits, 0)) AS traits,
-          sum(coalesce(v.unsafe_methods, 0)) AS methods, sum(coalesce(v.rs_lines, 0)) AS lines,
-          count(CASE WHEN v.forbids_unsafe THEN 1 END) AS forbids,
-          count(CASE WHEN v.has_build_script THEN 1 END) AS buildScripts,
-          collect({dep: dep, v: v}) AS all
-     UNWIND all AS x
-     WITH crates, scanned, total, functions, exprs, impls, traits, methods, lines, forbids, buildScripts, x.dep AS dep, x.v AS v
-     ORDER BY coalesce(v.unsafe_total, -1) DESC, dep.name
-     LIMIT $limit
-     RETURN crates, scanned, total, functions, exprs, impls, traits, methods, lines, forbids, buildScripts,
-            dep.name AS name, v.version AS version, v.unsafe_total AS depTotal,
-            v.unsafe_exprs AS depExprs, v.rs_lines AS depLines, v.forbids_unsafe AS depForbids,
-            coalesce(v.has_build_script, false) AS depBuild, v.unsafe_scanner IS NOT NULL AS depScanned`,
-    { crate, version: head.version, limit: neo4j.int(limit) },
-  );
-  const summary = rows[0]
-    ? {
-        crates: rows[0].crates,
-        scanned: rows[0].scanned,
-        total: rows[0].total,
-        functions: rows[0].functions,
-        exprs: rows[0].exprs,
-        impls: rows[0].impls,
-        traits: rows[0].traits,
-        methods: rows[0].methods,
-        lines: rows[0].lines,
-        forbids: rows[0].forbids,
-        buildScripts: rows[0].buildScripts,
+  const seen = new Set();
+  let truncated = false;
+  let frontier = [];
+  for (let hop = 0; hop < hops && (hop === 0 || frontier.length) && !truncated; hop += 1) {
+    const rows = await read(
+      `${hop === 0 ? 'MATCH (v:Version {name: $crate, version: $version})' : `MATCH (a:Crate) WHERE a.name IN $names ${CURRENT_VERSION}`}
+       MATCH (v)-[d:DEPENDS_ON]->(dep:Crate) WHERE toLower(coalesce(d.kind, 'normal')) <> 'dev'
+       WITH DISTINCT dep
+       RETURN dep.name AS name ORDER BY coalesce(dep.downloads, 0) DESC`,
+      hop === 0 ? { crate, version: head.version } : { names: frontier },
+    );
+    frontier = [];
+    for (const { name } of rows) {
+      if (seen.has(name)) continue;
+      if (seen.size >= DEPS_CRATES_MAX) {
+        truncated = true;
+        break;
       }
-    : { crates: 0, scanned: 0, total: 0, functions: 0, exprs: 0, impls: 0, traits: 0, methods: 0, lines: 0, forbids: 0, buildScripts: 0 };
+      seen.add(name);
+      frontier.push(name);
+    }
+  }
+  const rows = seen.size
+    ? await read(
+        `MATCH (a:Crate) WHERE a.name IN $names
+         ${CURRENT_VERSION}
+         RETURN a.name AS name, v.version AS version, v.unsafe_total AS total, v.unsafe_functions AS functions, v.unsafe_exprs AS exprs,
+                v.unsafe_impls AS impls, v.unsafe_traits AS traits, v.unsafe_methods AS methods, v.rs_lines AS lines,
+                v.forbids_unsafe AS forbidsUnsafe, coalesce(v.has_build_script, false) AS hasBuildScript,
+                v.unsafe_scanner IS NOT NULL AS scanned`,
+        { names: [...seen] },
+      )
+    : [];
+  const byName = new Map(rows.map((r) => [r.name, r]));
+  const all = [...seen].map((name) => byName.get(name) ?? { name, version: null, total: null, exprs: null, lines: null, forbidsUnsafe: null, hasBuildScript: false, scanned: false });
+  const summary = {
+    crates: all.length,
+    scanned: all.filter((r) => r.scanned).length,
+    ...Object.fromEntries(SUM_FIELDS.map((f) => [f, all.reduce((n, r) => n + (r[f] ?? 0), 0)])),
+    forbids: all.filter((r) => r.forbidsUnsafe).length,
+    buildScripts: all.filter((r) => r.hasBuildScript).length,
+  };
+  all.sort((a, b) => (b.total ?? -1) - (a.total ?? -1) || a.name.localeCompare(b.name));
   return {
     crate,
     version: head.version,
-    depth: hops + 1,
+    depth: hops,
+    truncated,
     summary,
-    deps: rows.map((r) => ({
-      name: r.name,
-      version: r.version,
-      total: r.depTotal,
-      exprs: r.depExprs,
-      lines: r.depLines,
-      forbidsUnsafe: r.depForbids,
-      hasBuildScript: r.depBuild,
-      scanned: r.depScanned,
-    })),
+    deps: all.slice(0, limit).map(({ name, version: v, total, exprs, lines, forbidsUnsafe, hasBuildScript, scanned }) => ({ name, version: v, total, exprs, lines, forbidsUnsafe, hasBuildScript, scanned })),
   };
 };

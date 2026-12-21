@@ -160,7 +160,7 @@ export function DepsView({ target, options, onOptionsChange, onBusy, onError, on
       onError(null);
       try {
         // Reverse expansions stop at the 60 best-downloaded dependents; a popular crate has 10^4+.
-        const exp = await depsApi.expand(name, { ...options, limit: options.direction === 'in' ? 60 : Math.max(options.limit, 200) });
+        const exp = await depsApi.expand(name, { ...options, limit: options.direction === 'in' ? 60 : options.limit });
         setGraph((g) => (g ? mergeExpansion(g, exp) : g));
         setSelected(name);
         window.setTimeout(fitAll, 250);

@@ -410,6 +410,16 @@ export class LodIndex {
     return result;
   }
 
+  /** Crates that ever depended on `name`, most-downloaded first; null when the crate is not in the index. */
+  dependentsOf(name, limit) {
+    const i = this.byName.get(name);
+    if (i === undefined) return null;
+    const list = [];
+    for (let e = this.inStart[i]; e < this.inStart[i + 1]; e++) list.push(e);
+    list.sort((p, q) => this.downloads[this.inIdx[q]] - this.downloads[this.inIdx[p]]);
+    return list.slice(0, limit).map((e) => ({ name: this.names[this.inIdx[e]], versions: this.inW[e] }));
+  }
+
   communityLabel(id) {
     const c = this.communityById.get(id);
     return c ? { id: c.id, size: c.size, top: c.top } : null;

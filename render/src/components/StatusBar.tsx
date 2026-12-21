@@ -61,7 +61,7 @@ export function StatusBar(props: Props) {
           <span title="what was loaded for the root crate">
             {overviewMeta.name}
             {overviewMeta.version ? ` ${overviewMeta.version}` : ''}: {fmtInt(overviewMeta.depsTotal)} deps
-            {overviewMeta.callsTotal - (overviewMeta.selfCalls ? 1 : 0) > 0 ? ` · calls into ${fmtInt(overviewMeta.callsTotal - (overviewMeta.selfCalls ? 1 : 0))} crates` : ''} ·{' '}
+            {overviewMeta.callsTotal - (overviewMeta.selfCalls ? 1 : 0) > 0 ? ` · calls into ${overviewMeta.callsPartial ? 'at least ' : ''}${fmtInt(overviewMeta.callsTotal - (overviewMeta.selfCalls ? 1 : 0))} crates` : ''} ·{' '}
             {fmtInt(overviewMeta.counts.dependents)} dependent crates · {fmtInt(overviewMeta.counts.versions)} versions · {fmtInt(overviewMeta.elapsedMs)} ms
           </span>
         </>

@@ -44,31 +44,76 @@ export const nameParams = (q) => {
   return { q: text.toLowerCase(), re: hasWildcard(text) ? wildcardRegex(text) : null };
 };
 
-/** Above this many crates a pattern filters the version scan instead of anchoring on the names. */
-const NAME_ANCHOR_MAX = 5000;
+/**
+ * Binds `v` to crate `a`'s current version: crates.io's default version (registry job,
+ * `Crate.default_version`; one seek on the (name, version) constraint) or, when that is unset or its
+ * node has not been imported yet, the highest version (`Version.latest`, which needs a VERSION_OF
+ * expansion over every version of the crate, ~1.5 ms per crate).
+ */
+export const CURRENT_VERSION = `
+  CALL {
+    WITH a
+    MATCH (v:Version {name: a.name, version: a.default_version}) RETURN v
+    UNION
+    WITH a
+    WITH a WHERE a.default_version IS NULL OR NOT EXISTS { (:Version {name: a.name, version: a.default_version}) }
+    MATCH (a)-[:VERSION_OF]->(v:Version {latest: true}) RETURN v
+  }`;
+
+/** Above this many crates a pattern filters the pool instead of anchoring on the names. */
+const NAME_ANCHOR_MAX = 2000;
+
+/** Crates a version table ranks by default. `all` versions of a crate are ~40x the reads of its current one. */
+export const DEFAULT_POOL = { latest: 2000, all: 500 };
+const MAX_POOL = 50_000;
+
+/** `pool` query parameter: how many of the most-downloaded crates to rank; null = every crate (`all`). */
+export const parsePool = (value, scope) => {
+  if (value === 'all') return null;
+  const n = Number.parseInt(value ?? '', 10);
+  return Number.isFinite(n) && n > 0 ? Math.min(MAX_POOL, Math.max(100, n)) : DEFAULT_POOL[scope];
+};
+
+/** Crate names for a table filter: exact (any case) or a pattern, at most `max + 1`. */
+const namesFor = async (read, int, text, names, max) => {
+  if (hasWildcard(text)) {
+    if (names?.ready) return names.match(text, max + 1);
+    const rows = await read(`MATCH (c:Crate) WHERE c.name =~ $re RETURN c.name AS name LIMIT $max`, { re: wildcardRegex(text), max: int(max + 1) });
+    return rows.map((r) => r.name);
+  }
+  const typed = [...new Set([text, text.toLowerCase(), names?.fold(text)].filter(Boolean))];
+  const exact = (await read(`MATCH (c:Crate) WHERE c.name IN $names RETURN c.name AS name`, { names: typed })).map((r) => r.name);
+  if (exact.length || names?.ready) return exact;
+  return (await read(`MATCH (c:Crate) WHERE toLower(c.name) = $q RETURN c.name AS name LIMIT 1`, { q: text.toLowerCase() })).map((r) => r.name);
+};
+
+/** The filter's crate names when they are few enough to start a query from, else null (no filter, or a broad pattern). */
+export const anchorNames = async (read, int, q, names) => {
+  const text = String(q ?? '').trim();
+  if (!text) return null;
+  const found = await namesFor(read, int, text, names, NAME_ANCHOR_MAX);
+  return found.length > NAME_ANCHOR_MAX ? null : found;
+};
 
 /**
- * Crate-name filter for the version tables (unsafe, build, native, diffs). Their scans walk a sort
- * index until the page is full, so a filter that matches few versions (an exact name, a rare pattern)
- * would read every version first. Resolve the crate names up front instead (one index lookup, or a
- * regex over the ~340k crate names) and start from those crates.
- * Returns `{ match, filter, params, crates }` to splice into `MATCH (v:Version) WHERE ... AND filter`.
+ * Where a version table (unsafe, build, native, diffs) reads its rows from. Ranking every version in
+ * scope reads each one from disk, which no longer fits the page cache, so the rows come from a bounded
+ * set of crates: the ones the name filter matches, else the `pool` most-downloaded. `pool` null scans
+ * every version. `from` ends in WHERE; splice predicates on `v` after it.
  */
-export const crateNameScope = async (read, int, q) => {
+export const versionSource = async (read, int, { q, scope, pool, names }) => {
   const text = String(q ?? '').trim();
-  const all = { match: 'MATCH (v:Version)', filter: 'true', params: {}, crates: null };
-  if (!text) return all;
-  let names;
-  if (hasWildcard(text)) {
-    const rows = await read(`MATCH (c:Crate) WHERE c.name =~ $re RETURN c.name AS name LIMIT $max`, { re: wildcardRegex(text), max: int(NAME_ANCHOR_MAX + 1) });
-    if (rows.length > NAME_ANCHOR_MAX) return { ...all, filter: 'v.name =~ $nameRe', params: { nameRe: wildcardRegex(text) } };
-    names = rows.map((r) => r.name);
-  } else {
-    const typed = [...new Set([text, text.toLowerCase()])];
-    names = (await read(`MATCH (c:Crate) WHERE c.name IN $names RETURN c.name AS name`, { names: typed })).map((r) => r.name);
-    if (!names.length) {
-      names = (await read(`MATCH (c:Crate) WHERE toLower(c.name) = $q RETURN c.name AS name LIMIT 1`, { q: text.toLowerCase() })).map((r) => r.name);
-    }
+  const versions = scope === 'all' ? 'MATCH (a)-[:VERSION_OF]->(v:Version)' : CURRENT_VERSION;
+  const anchor = await anchorNames(read, int, text, names);
+  if (anchor) return { from: `MATCH (a:Crate) WHERE a.name IN $crateNames ${versions} WITH v WHERE`, params: { crateNames: anchor }, pool: null };
+  const re = text ? { nameRe: wildcardRegex(text) } : {};
+  if (pool === null) {
+    return { from: `MATCH (v:Version) WHERE ${scope === 'all' ? 'true' : 'v.latest = true'}${text ? ' AND v.name =~ $nameRe' : ''} AND`, params: re, pool: null };
   }
-  return { match: 'MATCH (nc:Crate WHERE nc.name IN $crateNames)-[:VERSION_OF]->(v:Version)', filter: 'true', params: { crateNames: names }, crates: names.length };
+  return {
+    from: `MATCH (a:Crate) WHERE a.downloads IS NOT NULL WITH a ORDER BY a.downloads DESC LIMIT $pool
+     ${text ? 'WITH a WHERE a.name =~ $nameRe' : ''} ${versions} WITH v WHERE`,
+    params: { ...re, pool: int(pool) },
+    pool,
+  };
 };

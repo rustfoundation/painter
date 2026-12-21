@@ -94,7 +94,7 @@ export function ReleasesView({ busy, onBusy, onError, onOpenCrate, onOpenUser }:
   const [q, setQ] = useState('');
   const qDebounced = useDebounced(q);
   const [minDownloads, setMinDownloads] = useState(0);
-  const [limit, setLimit] = useState(100);
+  const [limit, setLimit] = useState(50);
   const { sort, desc, toggle } = useSort<ReleaseSort>('date', 'name');
   const [hist, setHist] = useState<ReleasesHistogram | null>(null);
 
@@ -194,7 +194,8 @@ export function ReleasesView({ busy, onBusy, onError, onOpenCrate, onOpenUser }:
         <RowsSelect value={limit} onChange={setLimit} />
         <span className="spacer" />
         <span className="muted small">
-          {board.rows.length.toLocaleString()} rows{board.hasMore ? '+' : ''} · {board.elapsed.toLocaleString()} ms
+          {board.rows.length.toLocaleString()} rows{board.hasMore ? '+' : ''}
+          {board.scan && (hist?.total ?? 0) > board.scan ? ` · from the ${desc || sort !== 'date' ? 'newest' : 'oldest'} ${board.scan.toLocaleString()} in the range; narrow the dates for the rest` : ''} · {board.elapsed.toLocaleString()} ms
         </span>
         <button onClick={copy} disabled={!board.rows.length} title="Copy the shown rows as tab-separated text">
           Copy TSV

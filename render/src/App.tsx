@@ -35,7 +35,7 @@ import { PublishersView } from './components/PublishersView';
 import { ReleasesView } from './components/ReleasesView';
 import { SupplyView } from './components/SupplyView';
 
-const DEFAULT_OPTIONS: CrateLoadOptions = { versions: 'latest', deps: true, invokes: true, dependents: false, limit: 200 };
+const DEFAULT_OPTIONS: CrateLoadOptions = { versions: 'latest', deps: true, invokes: true, dependents: false, limit: 100 };
 
 const errorMessage = (err: unknown): string => {
   if (err instanceof ApiError) return err.code ? `${err.message} [${err.code}]` : err.message;

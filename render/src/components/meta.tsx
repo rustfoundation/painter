@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ApiError, type StatsMeta, type UnsafeScope } from '../api';
 
 export const fmt = (n: number | null | undefined) => (n === null || n === undefined ? '—' : n.toLocaleString());
@@ -96,7 +96,7 @@ export function RowsSelect({ value, onChange }: { value: number; onChange: (n: n
     <label className="opt">
       rows
       <select value={value} onChange={(e) => onChange(Number(e.target.value))}>
-        {[50, 100, 250, 500, 1000].map((n) => (
+        {[25, 50, 100, 250, 500].map((n) => (
           <option key={n} value={n}>
             {n}
           </option>
@@ -105,6 +105,32 @@ export function RowsSelect({ value, onChange }: { value: number; onChange: (n: n
     </label>
   );
 }
+
+/** Newest versions the per-crate history routes return (server HISTORY_LIMIT). */
+const HISTORY_LIMIT = 300;
+export const versionCount = (n: number) => (n >= HISTORY_LIMIT ? `its newest ${n.toLocaleString()} versions` : `${n.toLocaleString()} version${n === 1 ? '' : 's'}`);
+
+/** How many of the most-downloaded crates a version board ranks; '' is the server's default for the scope. */
+export function PoolSelect({ value, scope, onChange, indexed }: { value: string; scope: UnsafeScope; onChange: (v: string) => void; /** The current order is index-backed: the default ranks every crate. */ indexed?: boolean }) {
+  return (
+    <label className="opt" title="Rank only the N most-downloaded crates. Every crate reads millions of versions and can take minutes. A crate filter searches all crates.">
+      among
+      <select value={value} onChange={(e) => onChange(e.target.value)}>
+        <option value="">{indexed ? 'every crate' : `top ${scope === 'all' ? '500' : '2,000'} crates`}</option>
+        {[5000, 20000].map((n) => (
+          <option key={n} value={n}>
+            top {n.toLocaleString()} crates
+          </option>
+        ))}
+        {!indexed && <option value="all">every crate (slow)</option>}
+      </select>
+    </label>
+  );
+}
+
+/** What the rows on screen were ranked from. */
+export const poolNote = (pool: number | null | undefined, q: string) =>
+  pool ? `among the ${pool.toLocaleString()} most-downloaded crates` : pool === null ? (q ? 'among matching crates' : 'among every crate') : '';
 
 export function CoverageTile({ scope, scanned, versions, note, title, stats }: { scope: UnsafeScope; scanned?: number; versions?: number; note?: ReactNode; title: string; stats?: StatsMeta | null }) {
   const fresh = freshness(stats);
@@ -219,8 +245,9 @@ export function useStats<T>(fetch: (scope: UnsafeScope) => Promise<T>, scope: Un
   return stats;
 }
 
+/** Pages of one board. A new query aborts the previous request, which also cancels it in the database. */
 export function useLeaderboard<Row, Q extends object>(
-  fetch: (q: Q & { offset: number }) => Promise<{ rows: Row[]; hasMore: boolean; meta: { elapsedMs: number } }>,
+  fetch: (q: Q & { offset: number }, signal: AbortSignal) => Promise<{ rows: Row[]; hasMore: boolean; meta: { elapsedMs: number; pool?: number | null; scan?: number | null } }>,
   query: Q,
   onBusy: (b: boolean) => void,
   onError: (m: string | null) => void,
@@ -228,21 +255,34 @@ export function useLeaderboard<Row, Q extends object>(
   const [rows, setRows] = useState<Row[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [elapsed, setElapsed] = useState(0);
+  const [pool, setPool] = useState<number | null | undefined>(undefined);
+  const [scan, setScan] = useState<number | null>(null);
   const [generation, setGeneration] = useState(0);
+  const inFlight = useRef<AbortController | null>(null);
   const load = useCallback(
     async (offset: number) => {
+      inFlight.current?.abort();
+      const ctl = new AbortController();
+      inFlight.current = ctl;
       onBusy(true);
       onError(null);
       try {
-        const r = await fetch({ ...query, offset });
+        const r = await fetch({ ...query, offset }, ctl.signal);
+        if (ctl.signal.aborted) return;
         setRows((prev) => (offset ? [...prev, ...r.rows] : r.rows));
         setHasMore(r.hasMore);
         setElapsed(r.meta.elapsedMs);
+        setPool(r.meta.pool);
+        setScan(r.meta.scan ?? null);
       } catch (err) {
-        if (!offset) setRows([]);
+        if (ctl.signal.aborted) return;
+        if (!offset) {
+          setRows([]);
+          setHasMore(false);
+        }
         onError(errorMessage(err));
       } finally {
-        onBusy(false);
+        if (!ctl.signal.aborted) onBusy(false);
       }
     },
     [fetch, query, onBusy, onError],
@@ -250,9 +290,13 @@ export function useLeaderboard<Row, Q extends object>(
   useEffect(() => {
     setGeneration((g) => g + 1);
     void load(0);
-  }, [load]);
+    return () => {
+      inFlight.current?.abort();
+      onBusy(false);
+    };
+  }, [load, onBusy]);
   const loadMore = useCallback(() => void load(rows.length), [load, rows.length]);
-  return useMemo(() => ({ rows, hasMore, elapsed, loadMore, generation }), [rows, hasMore, elapsed, loadMore, generation]);
+  return useMemo(() => ({ rows, hasMore, elapsed, pool, scan, loadMore, generation }), [rows, hasMore, elapsed, pool, scan, loadMore, generation]);
 }
 
 export function useCrateHistory<Row>(fetch: (name: string) => Promise<Row[]>, onError: (m: string | null) => void) {

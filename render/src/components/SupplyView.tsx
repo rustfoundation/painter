@@ -33,11 +33,11 @@ const dl = (n: number | null | undefined) => (
 
 export function SupplyView({ busy, onBusy, onError, onOpenCrate, onOpenUser }: Props) {
   const [signal, setSignal] = useState<Signal>('bus');
-  const [top, setTop] = useState(2000);
+  const [top, setTop] = useState(1000);
   const [since, setSince] = useState(daysAgo(180));
   const [minDownloads, setMinDownloads] = useState(100_000);
   const [self, setSelf] = useState<'exclude' | 'include'>('exclude');
-  const [limit, setLimit] = useState(100);
+  const [limit, setLimit] = useState(50);
 
   const busQuery = useMemo(() => ({ top, limit }), [top, limit]);
   const addQuery = useMemo(() => ({ since, minDownloads, self, limit }), [since, minDownloads, self, limit]);
