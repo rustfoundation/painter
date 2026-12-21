@@ -10,6 +10,8 @@ import {
   HistoryStrip,
   LoadMore,
   pct,
+  PoolSelect,
+  poolNote,
   RowsSelect,
   ScopeSelect,
   SortHeaders,
@@ -18,6 +20,7 @@ import {
   useCrateHistory,
   useDebounced,
   useLeaderboard,
+  versionCount,
   useSort,
   useStats,
   type Column,
@@ -97,7 +100,7 @@ function NativeHistory({ name, versions, onPick }: { name: string; versions: Nat
       }}
       head={
         <>
-          <b>{name}</b> across {versions.length.toLocaleString()} version{versions.length === 1 ? '' : 's'}
+          <b>{name}</b> across {versionCount(versions.length)}
           <span className="muted">
             {' '}
             · {scanned.length.toLocaleString()} scanned · {withNative.length.toLocaleString()} with native code · bar height = native lines,{' '}
@@ -118,11 +121,12 @@ export function NativeView({ busy, onBusy, onError, onOpenCrate }: Props) {
   const [prebuilt, setPrebuilt] = useState<UnsafeTri>('any');
   const [lang, setLang] = useState<NativeLang | ''>('');
   const [minLines, setMinLines] = useState(0);
-  const [limit, setLimit] = useState(100);
+  const [limit, setLimit] = useState(50);
+  const [pool, setPool] = useState('');
   const [expanded, setExpanded] = useState<string | null>(null);
 
   const stats = useStats<NativeStats>(api.nativeStats, scope, onError);
-  const query = useMemo(() => ({ scope, sort, desc, q: qDebounced, vendored, prebuilt, lang, minLines, limit }), [scope, sort, desc, qDebounced, vendored, prebuilt, lang, minLines, limit]);
+  const query = useMemo(() => ({ scope, pool, sort, desc, q: qDebounced, vendored, prebuilt, lang, minLines, limit }), [scope, pool, sort, desc, qDebounced, vendored, prebuilt, lang, minLines, limit]);
   const board = useLeaderboard<NativeRow, typeof query>(api.nativeTop, query, onBusy, onError);
   const { history, ensure } = useCrateHistory<NativeRow>(api.nativeCrate, onError);
 
@@ -221,6 +225,7 @@ export function NativeView({ busy, onBusy, onError, onOpenCrate }: Props) {
 
       <div className="unsafe-controls">
         <ScopeSelect scope={scope} onChange={setScope} />
+        <PoolSelect value={pool} scope={scope} onChange={setPool} />
         <NameFilter value={q} onChange={setQ} />
         <TriSelect label="vendored" value={vendored} onChange={setVendored} title="Enough native code to be a library in its own right" />
         <TriSelect label="prebuilt" value={prebuilt} onChange={setPrebuilt} title="Ships .a / .so / .dll / .o files" />
@@ -242,7 +247,7 @@ export function NativeView({ busy, onBusy, onError, onOpenCrate }: Props) {
         <RowsSelect value={limit} onChange={setLimit} />
         <span className="spacer" />
         <span className="muted small">
-          {board.rows.length.toLocaleString()} rows{board.hasMore ? '+' : ''} · {board.elapsed.toLocaleString()} ms
+          {board.rows.length.toLocaleString()} rows{board.hasMore ? '+' : ''} {poolNote(board.pool, qDebounced)} · {board.elapsed.toLocaleString()} ms
         </span>
         <button onClick={copy} disabled={!board.rows.length} title="Copy the shown rows as tab-separated text">
           Copy TSV
@@ -329,7 +334,7 @@ export function NativeView({ busy, onBusy, onError, onOpenCrate }: Props) {
           </tbody>
         </table>
         {board.rows.length === 0 && !busy && (
-          <p className="muted pad">{stats && stats.scanned === 0 ? 'Nothing scanned yet: run painter generate-metadata --job native.' : 'No versions match the filters.'}</p>
+          <p className="muted pad">{stats && stats.scanned === 0 ? 'Nothing scanned yet: run painter generate-metadata --job native.' : board.pool ? `No versions match the filters ${poolNote(board.pool, qDebounced)}; widen “among” to look further.` : 'No versions match the filters.'}</p>
         )}
         <LoadMore hasMore={board.hasMore} busy={busy} limit={limit} onClick={board.loadMore} />
       </div>

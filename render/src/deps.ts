@@ -28,7 +28,7 @@ export const DEFAULT_DEPS_OPTIONS: DepsOptions = {
   kinds: { normal: true, build: false, dev: false },
   optional: false,
   depth: 2,
-  limit: 300,
+  limit: 150,
 };
 
 export interface DepsNode {

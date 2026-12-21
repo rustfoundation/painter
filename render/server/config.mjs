@@ -24,7 +24,7 @@ export const config = {
   // Queries always run in a read transaction, but you may want this off on a shared deployment.
   allowCypher: env('RENDER_ALLOW_CYPHER', 'true') !== 'false',
   // Deps view: crates drawn per tree by default, and the most a request may ask for.
-  depsDefaultNodes: int('RENDER_DEPS_DEFAULT_NODES', 300),
+  depsDefaultNodes: int('RENDER_DEPS_DEFAULT_NODES', 150),
   depsMaxNodes: int('RENDER_DEPS_MAX_NODES', 2_000),
   depsCacheMs: int('RENDER_DEPS_CACHE_MS', 600_000),
   // Whole-relationship-type scans (unsafe:all live fallback, ecosystem-wide queries).

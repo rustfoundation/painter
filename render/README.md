@@ -98,9 +98,34 @@ name, case-insensitive. Only `*` (any run of characters) and `?` (one character)
 picking one sets that exact name. A pattern in a graph view's box (or the Callers function box) opens
 the best match, by downloads (Map: importance, Callers: callers). In the table views (Unsafe, Build
 scripts, Native code, Diffs, Releases, a publisher's crates, Callers) it returns every matching row,
-and in the Publishers login box it lists every matching login. The version tables resolve the crate
-names first (`crateNameScope`: one index lookup, or a regex over the crate names when at most 5,000
-match) and start from those crates, so an exact or rare filter does not walk every version.
+and in the Publishers login box it lists the matching logins (at most 200). Crate names are matched in
+memory (`server/names.mjs`: every name, loaded at start, refreshed every 15 minutes), and the version
+tables start from the matching crates when there are at most 2,000, so an exact or rare filter searches
+all crates without walking every version.
+
+### Query limits
+
+The database is much larger than its page cache, so a query that touches every version reads from disk
+until it times out. Views therefore start from a bounded amount and widen on request:
+
+| Where | Default | More |
+| --- | --- | --- |
+| Unsafe / Build / Native / Diffs rows | ranked among the 2,000 most-downloaded crates (500 for "all versions"); Unsafe by total ranks every crate (index order) | "among" selector, `pool=N` (100-50,000) or `pool=all` (180 s timeout) |
+| Table rows | 50 | "Load more", `limit` up to 500 |
+| A crate's version history | newest 300 versions | |
+| Callers | 2,000 calling functions, 50 crates a page | "expand" x5 or all, `cap` up to 250,000 (180 s timeout) |
+| Function search | first 300 matches (600 inside a crate, 1,500 for a pattern), best 30 shown; 3 characters minimum | `crate::` prefix |
+| Function's callees | 2,000 compiled copies, 500 callees | |
+| Deps | 150 crates | toolbar limit up to 2,000 |
+| Releases sorted / filtered | newest 20,000 of the range (a crate filter covers all of it) | narrower dates |
+| Publisher page | 200 crates | "Load all", `limit` up to 5,000 |
+| Supply chain | top 1,000 crates; owner additions among the top 20,000 | "top crates" up to 20,000 |
+| Call counts in Default | 5,000 call edges ("at least N") | |
+
+Everything else runs under `NEO4J_QUERY_TIMEOUT_MS` (30 s); a timeout is a 504 that says so. When a
+client drops a request (typing on, changing a filter, leaving the view), its queries are terminated in
+the database (`SHOW TRANSACTIONS` by the request id in the transaction metadata), except the ones that
+fill a cache other requests share.
 
 **Default**: one crate's overview (`GET /api/graph/overview/:name`, `server/overview.mjs`; the name
 is exact, or a `*` / `?` pattern). One bounded Cypher round trip returns the
@@ -124,7 +149,7 @@ returns raw relationships and merges nodes, relationships, and paths into the ca
 
 **Deps**: one crate's dependency tree, root on top and one row per hop (layered layout, not force).
 By default it follows the root's current version (`Crate.default_version`, else `Version.latest`)
-and its required normal dependencies, two hops deep, at most 300 crates. Toolbar toggles add
+and its required normal dependencies, two hops deep, at most 150 crates. Toolbar toggles add
 optional (drawn fainter), build (orange), and dev (purple) edges; "any version" switches to the
 Map's crate-level `LOD_DEP` edges (width = versions declaring it); "dependents" walks `LOD_DEP`
 backwards, keeping the 30 best-downloaded dependents of the root and 3 of each of those, and in
@@ -156,22 +181,23 @@ a regex over that crate's symbols; a global pattern seeds from the TEXT index on
 which must be at least 3 characters, then filters with the regex). Enter without a picked suggestion
 opens plain text only as an exact function name ("no function named X" otherwise) and a pattern's
 match with the most callers. The result is aggregated per caller crate (ordered by downloads, with
-the calling versions and the number of calling functions) and paged server-side (100 crates a page,
+the calling versions and the number of calling functions) and paged server-side (50 crates a page,
 up to 500; sort by downloads / functions / versions / crate). The server caches the per-version
-aggregate (no function names) per (function, pin, cap) for 10 minutes, 20 entries, so paging,
+aggregate (no function names) per (function, pin, cap) for 10 minutes, 50 entries, so paging,
 sorting, and the caller crate filter (exact name, or a pattern like `tokio*`, with hints from the
 cached list) never re-run the fan-in; calling function names (40 per crate) are fetched for the
 page's crates only. A crate row opens into its calling functions, and a function opens into its own
-callers one level further out (paged 50 at a time). The callee version is pinned to the latest (newest stable if that is a pre-release) by default: a caller counts
+callers one level further out (paged 25 at a time). The callee version is pinned to the latest (newest stable if that is a pre-release) by default: a caller counts
 when its `DEPENDS_ON` requirement admits that version (`unverified` when it has no direct dependency,
 dropped when the requirement excludes it). The graph pane draws the current page's crates (edge width = calling
 functions, node size = downloads); `calls` flips to what the function calls. Hot symbols are answered
-from the first 15,000 calling functions with an "expand all" link, since every calling function is a
+from the first 2,000 calling functions with links to expand further or fully, since every calling function is a
 random read. `focus` re-roots on any function; `graph` / `deps` open the crate in those views.
 
 **Unsafe**, **Build scripts**, **Native code**, **Diffs**: leaderboards over the `generate-metadata`
-properties (`docker/queries.md` lists them). Scope is latest versions (index-backed) or all
-versions (full scan, seconds); sorting and filtering are server-side. A run of `generate-metadata`
+properties (`docker/queries.md` lists them). Scope is each crate's current version
+(crates.io's default version, else the highest) or all versions, among the most-downloaded crates (see
+Query limits); sorting and filtering are server-side. A run of `generate-metadata`
 may still be in progress, so versions a job has not reached are absent from its view. Native
 "vendored" thresholds are in `docker/queries.md`. Diffs exclude first versions by default, since
 everything counts as added there. Unsafe also shows unsafe carried in by dependencies (dev-dependencies
@@ -252,7 +278,7 @@ obvious ones:
 | `GET /api/symbols/callers?fn&versions&cap&localCrate&localVersions&offset&limit&sort&desc&filter` | one page of caller crates (cached aggregate), per-version requirement status, names for the page's crates; totals for the filtered set, `meta.hasMore`, `meta.truncated` when `total > cap` |
 | `GET /api/symbols/callers/crates?fn&versions&cap&q&limit` | caller crate names containing `q` (filter hints), off the same cached aggregate |
 | `GET /api/symbols/callees?fn&crate&version` | what a function calls, in the chosen or newest compiled copy |
-| `GET /api/{unsafe,build,native,diffs}/{stats,top,crate/:name}` | leaderboard tiles, sorted/filtered rows (`hasMore` for paging), one crate's per-version history; stats come from the jobs service's `Stats` nodes (`computedAt`), live + cached 60 s without one |
+| `GET /api/{unsafe,build,native,diffs}/{stats,top,crate/:name}` | leaderboard tiles, sorted/filtered rows (`pool` = crates ranked, `hasMore` for paging), one crate's per-version history; stats come from the jobs service's `Stats` nodes (`computedAt`), live + cached 60 s without one |
 | `GET /api/stats/status`, `POST /api/stats/refresh` | stored `Stats` ages; refresh forwarded to `RENDER_JOBS_URL` (503 without one) |
 | `GET /api/registry/*`, `/api/publishers/*`, `/api/releases*`, `/api/supply/*` | registry, publisher, release, and supply-chain data |
 | `POST /api/cypher` | `{query, params}`, read-only, row-capped; 403 when disabled |

@@ -13,26 +13,30 @@
 // (`unexpanded`), so the client can show "+N" and fetch them on demand with `expand`.
 
 import neo4j from 'neo4j-driver';
+import { CURRENT_VERSION } from './match.mjs';
 
 export const KINDS = ['normal', 'build', 'dev'];
 const KIND_LABELS = { normal: 'Normal', build: 'Build', dev: 'Dev' };
 
 const CHUNK = 250;
-/** Candidates per crate for the reverse walk before latest-version verification trims them. */
+/**
+ * Candidates per crate for the reverse walk before latest-version verification trims them. Most of a popular
+ * crate's top dependents dropped it since (rand: 5 of the first 150 still use it, 40 of 400), so few is too few.
+ */
 const REVERSE_CANDIDATES = 400;
 /**
  * A reverse level expands crates best-downloaded first while their summed crate-level in-degree stays
- * under this; expanding one crate costs time proportional to its in-degree (serde: 130k, 0.4 s), so
- * a level of 300 popular crates would otherwise take minutes. The rest keep their `+N` count.
+ * under this; without the Map index, expanding one crate reads every dependent to rank it (cold: ~1 ms
+ * each), so a level of popular crates would otherwise take minutes. The rest keep their `+N` count.
  */
-const REVERSE_INDEGREE_BUDGET = 60_000;
+const REVERSE_INDEGREE_BUDGET = 15_000;
 /** At most this many crates of a reverse frontier are expanded per level (best-downloaded first). */
-const REVERSE_FRONTIER_MAX = 50;
+const REVERSE_FRONTIER_MAX = 30;
 /**
  * Candidates per reverse level across the whole frontier. Each candidate costs a version seek plus a
  * DEPENDS_ON check (~1 ms), so a level is bounded to about this many milliseconds.
  */
-const REVERSE_CANDIDATES_PER_LEVEL = 1_500;
+const REVERSE_CANDIDATES_PER_LEVEL = 1_200;
 /**
  * Reverse trees keep at most this many new dependents per crate on level 1, 2, ... (best-downloaded
  * first); popular crates have 10^4-10^5 dependents and a full budget of them is an unreadable grid.
@@ -67,6 +71,8 @@ export const parseDepsQuery = (query, config) => {
   };
 };
 
+const describeOpts = ({ dependentsOf, ...opts }) => opts;
+
 const chunked = (items, size) => {
   const out = [];
   for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
@@ -74,22 +80,6 @@ const chunked = (items, size) => {
 };
 
 const kindLabels = (kinds) => kinds.map((k) => KIND_LABELS[k]);
-
-/**
- * Binds `v` to crate `a`'s current version: crates.io's default version (registry job,
- * `Crate.default_version`; one seek on the (name, version) constraint) or, when that is unset or its
- * node has not been imported yet, the highest version (`Version.latest`, which needs a VERSION_OF
- * expansion over every version of the crate, ~1.5 ms per crate).
- */
-const CURRENT_VERSION = `
-  CALL {
-    WITH a
-    MATCH (v:Version {name: a.name, version: a.default_version}) RETURN v
-    UNION
-    WITH a
-    WITH a WHERE a.default_version IS NULL OR NOT EXISTS { (:Version {name: a.name, version: a.default_version}) }
-    MATCH (a)-[:VERSION_OF]->(v:Version {latest: true}) RETURN v
-  }`;
 
 /**
  * One forward level: for every crate in `names`, its direct dependencies. Rows are aggregated per
@@ -134,15 +124,26 @@ const forwardLevel = async (readRows, names, opts) => {
 const reverseLevel = async (readRows, names, opts, perNode) => {
   const rows = [];
   for (const chunk of chunked(names, CHUNK)) {
-    const part =
-      opts.mode === 'latest'
-        ? await readRows(
-            `MATCH (c:Crate) WHERE c.name IN $names
+    // The in-memory Map index already knows each crate's dependents by downloads; ranking them in the
+    // database reads every one (rand: 33k nodes, half a minute cold) to keep a few dozen.
+    const known = opts.dependentsOf ? chunk.map((name) => ({ name, list: opts.dependentsOf(name, perNode) })) : null;
+    const pairs = known?.every((k) => k.list) ? known.flatMap((k) => k.list.map((d) => ({ from: d.name, to: k.name, versions: d.versions }))) : null;
+    const candidates = pairs
+      ? `UNWIND $pairs AS p
+             MATCH (c:Crate {name: p.to})
+             MATCH (a:Crate {name: p.from})
+             WITH c, a, p.versions AS versions`
+      : `MATCH (c:Crate) WHERE c.name IN $names
              MATCH (c)<-[r:LOD_DEP]-(a:Crate)
              WITH c, a, r ORDER BY coalesce(a.downloads, 0) DESC
              WITH c, collect({a: a, versions: r.versions})[0..$perNode] AS top
              UNWIND top AS t
-             WITH c, t.a AS a, t.versions AS versions
+             WITH c, t.a AS a, t.versions AS versions`;
+    const params = pairs ? { pairs } : { names: chunk, perNode: neo4j.int(perNode) };
+    const part =
+      opts.mode === 'latest'
+        ? await readRows(
+            `${candidates}
              ${CURRENT_VERSION}
              MATCH (v)-[d:DEPENDS_ON]->(c)
              WHERE d.kind IN $kinds AND ($optional OR coalesce(d.optional, false) = false)
@@ -151,18 +152,13 @@ const reverseLevel = async (readRows, names, opts, perNode) => {
                   collect(DISTINCT d.requirement) AS reqs
              RETURN a.name AS from, c.name AS to, kinds, optional, reqs[0] AS req, versions,
                     a.downloads AS downloads, COUNT { (a)<-[:LOD_DEP]-() } AS dependents`,
-            { names: chunk, perNode: neo4j.int(perNode), kinds: kindLabels(opts.kinds), optional: opts.optional },
+            { ...params, kinds: kindLabels(opts.kinds), optional: opts.optional },
           )
         : await readRows(
-            `MATCH (c:Crate) WHERE c.name IN $names
-             MATCH (c)<-[r:LOD_DEP]-(a:Crate)
-             WITH c, a, r ORDER BY coalesce(a.downloads, 0) DESC
-             WITH c, collect({a: a, versions: r.versions})[0..$perNode] AS top
-             UNWIND top AS t
-             WITH c, t.a AS a, t.versions AS versions
+            `${candidates}
              RETURN a.name AS from, c.name AS to, [] AS kinds, false AS optional, null AS req, versions,
                     a.downloads AS downloads, COUNT { (a)<-[:LOD_DEP]-() } AS dependents`,
-            { names: chunk, perNode: neo4j.int(perNode) },
+            params,
           );
     rows.push(...part);
   }
@@ -200,7 +196,7 @@ const edgeOf = (row) => ({
 });
 
 /** Reverse walk: the part of a frontier worth expanding within REVERSE_INDEGREE_BUDGET (see above). */
-const reverseFrontier = (frontier, nodes) => {
+const reverseFrontier = (frontier, nodes, indexed) => {
   const ranked = frontier
     .map((name) => nodes.get(name))
     .sort((a, b) => (b.downloads ?? 0) - (a.downloads ?? 0) || a.name.localeCompare(b.name));
@@ -208,7 +204,7 @@ const reverseFrontier = (frontier, nodes) => {
   let sum = 0;
   for (const n of ranked) {
     if (n.dependents === 0) continue;
-    if (kept.length > 0 && sum + n.dependents > REVERSE_INDEGREE_BUDGET) continue;
+    if (!indexed && kept.length > 0 && sum + n.dependents > REVERSE_INDEGREE_BUDGET) continue;
     sum += n.dependents;
     kept.push(n.name);
     if (kept.length >= REVERSE_FRONTIER_MAX) break;
@@ -260,16 +256,16 @@ export const depsTree = async (readRows, root, opts) => {
   };
 
   while (frontier.length > 0 && depth < opts.depth) {
-    if (opts.direction === 'in' && depth > 0) frontier = reverseFrontier(frontier, nodes);
+    if (opts.direction === 'in' && depth > 0) frontier = reverseFrontier(frontier, nodes, Boolean(opts.dependentsOf));
     if (frontier.length === 0) break;
-    // Only `room` new crates can be kept, so fetching many more candidates per crate is wasted work.
+    // Only `room` new crates can be kept, so far more candidates per crate would be wasted; about one in ten passes the current-version check.
     const room = opts.budget - nodes.size;
     if (room <= 0) {
       truncated = true;
       break;
     }
     const levelStarted = Date.now();
-    const perNode = Math.min(REVERSE_CANDIDATES, Math.max(20, Math.ceil(room * 1.5)), Math.max(10, Math.ceil(REVERSE_CANDIDATES_PER_LEVEL / frontier.length)));
+    const perNode = Math.min(REVERSE_CANDIDATES, Math.max(20, room * 3), Math.max(10, Math.ceil(REVERSE_CANDIDATES_PER_LEVEL / frontier.length)));
     let rows = await level(readRows, frontier, opts, perNode);
     queries += 1;
     depth += 1;
@@ -342,7 +338,7 @@ export const depsTree = async (readRows, root, opts) => {
     nodes: [...nodes.values()],
     edges,
     meta: {
-      ...opts,
+      ...describeOpts(opts),
       depthReached: depth,
       nodes: nodes.size,
       edges: edges.length,
@@ -394,6 +390,6 @@ export const depsExpand = async (readRows, name, opts) => {
     root: name,
     nodes: [...nodes.values()],
     edges,
-    meta: { ...opts, total: rows.length, truncated: rows.length > kept.length, elapsedMs: Date.now() - started },
+    meta: { ...describeOpts(opts), total: rows.length, truncated: rows.length > kept.length, elapsedMs: Date.now() - started },
   };
 };

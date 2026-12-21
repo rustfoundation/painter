@@ -42,8 +42,10 @@ const GRAPH_NODES_ROOT = 60;
 const GRAPH_NODES_CHILD = 20;
 /** Caller crates per page (server max 500); a function's own callers page in smaller steps. */
 const PAGE_SIZES = [50, 100, 200, 500];
-const DEFAULT_PAGE = 100;
-const CHILD_PAGE = 50;
+const DEFAULT_PAGE = 50;
+const CHILD_PAGE = 25;
+/** Shorter text matches too much of the symbol index to be worth a scan. */
+const MIN_SEARCH = 3;
 const NOT_FOUND_HINT = 'pick a suggestion or use * (e.g. serde_json::*from_str)';
 const UNVERIFIED_COLOR = '#6b7280';
 
@@ -77,7 +79,7 @@ function SymbolSearch({ value, onChange, onPick, autoFocus }: { value: string; o
     window.clearTimeout(timer.current);
     abort.current?.abort();
     const q = value.trim();
-    if (!open || q.length < 2) {
+    if (!open || q.length < MIN_SEARCH) {
       setResult(null);
       setSearching(false);
       return;
@@ -93,10 +95,13 @@ function SymbolSearch({ value, onChange, onPick, autoFocus }: { value: string; o
           setResult(r);
           setActive(-1);
         })
-        .catch(() => undefined)
+        .catch((err) => !ctl.signal.aborted && setNotice(`search failed: ${errorMessage(err)}`))
         .finally(() => !ctl.signal.aborted && setSearching(false));
     }, 250);
-    return () => window.clearTimeout(timer.current);
+    return () => {
+      window.clearTimeout(timer.current);
+      abort.current?.abort();
+    };
   }, [value, open]);
 
   // Flat list for keyboard navigation: crate prefixes first, then symbols in crate groups (a pattern
@@ -184,7 +189,7 @@ function SymbolSearch({ value, onChange, onPick, autoFocus }: { value: string; o
         }}
         spellCheck={false}
       />
-      {open && (notice || resolving || searching || items.length > 0 || (result && value.trim().length >= 2)) && (
+      {open && (notice || resolving || searching || items.length > 0 || (result && value.trim().length >= MIN_SEARCH)) && (
         <ul className="suggestions grouped">
           {notice && <li className="group notice">{notice}</li>}
           {resolving && <li className="group">opening…</li>}
@@ -228,7 +233,7 @@ function SymbolSearch({ value, onChange, onPick, autoFocus }: { value: string; o
                   : <>no function contains “{value.trim()}” · names are case-sensitive demangled paths; try <span className="mono">crate::</span> to list a crate's functions</>}
             </li>
           )}
-          {!searching && result && result.symbols.length >= 30 && !result.scope && <li className="group">top 30 by callers · add a crate:: prefix to narrow</li>}
+          {!searching && result && result.symbols.length >= 30 && !result.scope && <li className="group">best 30 of the first matches found · add a crate:: prefix to search one crate</li>}
           {!searching && result && items.length > 0 && !pattern && !notice && <li className="group muted">Enter opens only an exact name · ↑↓ to pick a suggestion · * and ? for patterns</li>}
         </ul>
       )}
@@ -355,7 +360,7 @@ interface TreeNode {
   limit: number;
   /** Request sequence: a response for an older page / sort is dropped. */
   req: number;
-  /** Calling functions to expand; undefined = server default, raised by "expand all". */
+  /** Calling functions to expand; undefined = server default, raised by "expand". */
   cap?: number;
 }
 
@@ -445,6 +450,8 @@ export function CallersView({ busy, onBusy, onError, onOpenCrate, onOpenDeps }: 
   const [tree, setTree] = useState<Map<string, TreeNode>>(new Map());
   const [callees, setCallees] = useState<CalleesResult | null>(null);
   const [calleesLoading, setCalleesLoading] = useState(false);
+  const [calleesError, setCalleesError] = useState<string | null>(null);
+  const [calleesTry, setCalleesTry] = useState(0);
   /** Filter box text, and the caller crate filter applied server-side (debounced from it). */
   const [filterText, setFilterText] = useState('');
   const [filter, setFilter] = useState('');
@@ -602,10 +609,9 @@ export function CallersView({ busy, onBusy, onError, onOpenCrate, onOpenDeps }: 
     if (mode === 'callees') setCallees(null);
   };
 
-  const expandAll = () => {
+  const expandTo = (fns: number) => {
     const node = tree.get(ROOT);
-    if (!node?.result) return;
-    refetch(node, { cap: node.result.meta.total + 1000, offset: 0 });
+    if (node) refetch(node, { cap: fns, offset: 0 });
   };
 
   const changePageSize = (limit: number) => {
@@ -622,18 +628,19 @@ export function CallersView({ busy, onBusy, onError, onOpenCrate, onOpenDeps }: 
   };
 
   // Callees of the root function, for the chosen version when it is exported, else the newest exported.
-  const calleesKey = root ? `${root.fn}@${pin}` : '';
+  const calleesKey = root ? `${root.fn}@${pin}#${calleesTry}` : '';
   const calleesFor = useRef('');
   useEffect(() => {
     if (mode !== 'callees' || !root || calleesFor.current === calleesKey) return;
     calleesFor.current = calleesKey;
     setCallees(null);
+    setCalleesError(null);
     setCalleesLoading(true);
     const pinnedExported = pin && versions.find((v) => v.version === pin)?.exported;
     api
       .callees(root.fn, root.crate, pinnedExported ? pin : null)
       .then((r) => calleesFor.current === calleesKey && setCallees(r))
-      .catch((err) => calleesFor.current === calleesKey && onError(errorMessage(err)))
+      .catch((err) => calleesFor.current === calleesKey && setCalleesError(errorMessage(err)))
       .finally(() => calleesFor.current === calleesKey && setCalleesLoading(false));
   }, [mode, root, calleesKey, pin, versions, onError]);
 
@@ -791,7 +798,7 @@ export function CallersView({ busy, onBusy, onError, onOpenCrate, onOpenDeps }: 
   const renderNode = (node: TreeNode): ReactElement[] => {
     const indent = { paddingLeft: `${10 + node.depth * 22}px` };
     if (!node.result && node.loading) return [<tr key={`${node.key}:loading`} className="info"><td colSpan={5} style={indent}>Loading callers of <span className="mono">{shortName(node.fn)}</span>…</td></tr>];
-    if (node.error) return [<tr key={`${node.key}:err`} className="info"><td colSpan={5} style={indent} className="danger">{node.error}</td></tr>];
+    if (node.error) return [<tr key={`${node.key}:err`} className="info"><td colSpan={5} style={indent} className="danger">{node.error} <button className="link" onClick={() => refetch(node)}>retry</button></td></tr>];
     const r = node.result!;
     const isRoot = node.key === ROOT;
     if (!r.meta.allCrates) {
@@ -901,6 +908,12 @@ export function CallersView({ busy, onBusy, onError, onOpenCrate, onOpenDeps }: 
   };
 
   const renderCallees = () => {
+    if (calleesError)
+      return (
+        <p className="danger pad">
+          {calleesError} <button className="link" onClick={() => setCalleesTry((n) => n + 1)}>retry</button>
+        </p>
+      );
     if (calleesLoading || !callees) return <p className="muted pad">Loading what {root ? shortName(root.fn) : 'it'} calls…</p>;
     if (!callees.from) return <p className="muted pad">No exported version of {root?.crate} defines {root ? shortName(root.fn) : 'this function'} (painter only has bitcode for compiled versions).</p>;
     return (
@@ -1025,6 +1038,8 @@ export function CallersView({ busy, onBusy, onError, onOpenCrate, onOpenDeps }: 
                   {m.filter ? <span className="muted"> {hasWildcard(m.filter) ? 'matching' : 'named'} {m.filter} (of {m.allCrates.toLocaleString()})</span> : null}
                   {pinned ? <span className="muted"> that can use {root.crate} {pin}</span> : null}
                 </span>
+              ) : rootNode?.error ? (
+                <span>Could not load the callers of <code>{root.fn}</code></span>
               ) : (
                 <span>Searching callers of <code>{root.fn}</code>…</span>
               )
@@ -1035,6 +1050,7 @@ export function CallersView({ busy, onBusy, onError, onOpenCrate, onOpenDeps }: 
                   <>
                     {' '}in <b>{callees.from.crate} {callees.from.version}</b> calls <b>{callees.meta.functions}</b> function{callees.meta.functions === 1 ? '' : 's'} of{' '}
                     <b>{callees.meta.crates}</b> crate{callees.meta.crates === 1 ? '' : 's'}
+                    {callees.meta.truncated ? <span className="muted"> (it calls more; only the first were read)</span> : null}
                   </>
                 ) : null}
               </span>
@@ -1044,8 +1060,16 @@ export function CallersView({ busy, onBusy, onError, onOpenCrate, onOpenDeps }: 
                 {m.truncated ? (
                   <>
                     only the first {m.scanned.toLocaleString()} calling functions were expanded (
-                    <button className="link" disabled={busy} title="Expand every calling function; cold database pages make this take tens of seconds for the hottest symbols" onClick={() => expandAll()}>
-                      expand all {m.total.toLocaleString()}
+                    {m.cap * 5 < m.total && (
+                      <>
+                        <button className="link" disabled={busy} title="Expand five times as many calling functions" onClick={() => expandTo(m.cap * 5)}>
+                          expand {(m.cap * 5).toLocaleString()}
+                        </button>
+                        {' or '}
+                      </>
+                    )}
+                    <button className="link" disabled={busy} title="Expand every calling function; the hottest symbols can take minutes when the database has to read them from disk" onClick={() => expandTo(m.total + 1000)}>
+                      all {m.total.toLocaleString()}
                     </button>
                     ) ·{' '}
                   </>

@@ -1,7 +1,7 @@
 // Dates are ISO strings (`toString(datetime)`), never driver temporal objects. Queries are index-backed
 // and LIMITed; only the publisher leaderboards aggregate a whole relationship type, so the routes cache them.
 import neo4j from 'neo4j-driver';
-import { hasWildcard, nameFilter, nameParams, wildcardRegex } from './match.mjs';
+import { anchorNames, hasWildcard, nameFilter, nameParams, wildcardRegex } from './match.mjs';
 
 const page = (rows, limit) => {
   const hasMore = rows.length > limit;
@@ -63,6 +63,9 @@ export const registryStats = async (read) => {
   return { ...counts[0], ...crates[0], ...latest[0], ...all[0] };
 };
 
+/** Accounts whose crates are counted per search; the shortest logins first, so an exact one is always in. */
+const USER_SCAN = 200;
+
 // `STARTS WITH` is case-sensitive and served by idx_user_login, so try the typed, lowercase and capitalised spellings.
 // A `*` / `?` query is a pattern over every login (73k users, 1.5k teams: a cheap scan), ranked by activity.
 export const searchUsers = async (read, q, limit) => {
@@ -72,10 +75,11 @@ export const searchUsers = async (read, q, limit) => {
       ['User', 'Team'].map((label) =>
         read(
           `MATCH (u:${label}) WHERE u.login =~ $re
+           WITH u LIMIT $scan
            WITH u, COUNT { (u)-[:PUBLISHED]->(:Crate) } AS crates, COUNT { (u)-[:OWNS]->() } AS owns
            RETURN u.login AS login, u.name AS name, crates, owns
            ORDER BY crates + owns DESC, u.login LIMIT $limit`,
-          { re, limit: neo4j.int(limit) },
+          { re, scan: neo4j.int(Math.max(USER_SCAN, limit)), limit: neo4j.int(limit) },
         ),
       ),
     );
@@ -85,10 +89,11 @@ export const searchUsers = async (read, q, limit) => {
   const [users, teams] = await Promise.all([
     read(
       `MATCH (u:User) WHERE ${variants.map((_, i) => `u.login STARTS WITH $v${i}`).join(' OR ')}
+       WITH u ORDER BY size(u.login), u.login LIMIT $scan
        WITH u, COUNT { (u)-[:PUBLISHED]->(:Crate) } AS crates, COUNT { (u)-[:OWNS]->() } AS owns
        RETURN u.login AS login, u.name AS name, crates, owns
        ORDER BY toLower(u.login) = $lower DESC, crates + owns DESC, size(u.login), u.login LIMIT $limit`,
-      { ...Object.fromEntries(variants.map((v, i) => [`v${i}`, v])), lower: q.toLowerCase(), limit: neo4j.int(limit) },
+      { ...Object.fromEntries(variants.map((v, i) => [`v${i}`, v])), lower: q.toLowerCase(), scan: neo4j.int(USER_SCAN), limit: neo4j.int(limit) },
     ),
     read(
       `MATCH (t:Team) WHERE toLower(t.login) CONTAINS $lower
@@ -110,15 +115,18 @@ const CRATE_FACTS = `
          coalesce(lv.has_build_script, false) AS hasBuildScript, coalesce(lv.has_native_code, false) AS hasNativeCode,
          coalesce(lv.vendored_native, false) AS vendoredNative, rel`;
 
-const CRATE_LIST_LIMIT = 5000;
+/** Crates per role on a profile (most-downloaded first), by default and at most. */
+export const PROFILE_CRATES = 200;
+export const PROFILE_CRATES_MAX = 5000;
 
-export const userProfile = async (read, login) => {
+export const userProfile = async (read, login, limit = PROFILE_CRATES) => {
   const [who] = await read(
     `OPTIONAL MATCH (u:User {login: $login})
      OPTIONAL MATCH (t:Team {login: $login})
      WITH coalesce(u, t) AS n
      WHERE n IS NOT NULL
-     RETURN labels(n)[0] AS kind, n.id AS id, n.login AS login, n.name AS name, n.gh_id AS ghId, toString(n.created_at) AS createdAt, n.avatar AS avatar`,
+     RETURN labels(n)[0] AS kind, n.id AS id, n.login AS login, n.name AS name, n.gh_id AS ghId, toString(n.created_at) AS createdAt, n.avatar AS avatar,
+            COUNT { (n)-[:OWNS]->() } AS ownedTotal, COUNT { (n)-[:PUBLISHED]->(:Crate) } AS publishedTotal`,
     { login },
   );
   if (!who) return null;
@@ -130,7 +138,7 @@ export const userProfile = async (read, login) => {
            WITH c, {first: toString(p.at), last: toString(p.last), versions: p.versions} AS rel
            ORDER BY c.downloads DESC LIMIT $limit
            ${CRATE_FACTS}`,
-          { login, limit: neo4j.int(CRATE_LIST_LIMIT) },
+          { login, limit: neo4j.int(limit) },
         )
       : [],
     read(
@@ -138,7 +146,7 @@ export const userProfile = async (read, login) => {
        WITH c, {since: toString(r.since), addedBy: r.added_by} AS rel
        ORDER BY c.downloads DESC LIMIT $limit
        ${CRATE_FACTS}`,
-      { login, limit: neo4j.int(CRATE_LIST_LIMIT) },
+      { login, limit: neo4j.int(limit) },
     ),
     label === 'User'
       ? read(
@@ -176,7 +184,10 @@ export const userProfile = async (read, login) => {
     withLatest: list.filter((c) => c.latestVersion).length,
     firstUpload: pubList.map((c) => c.published.first).sort()[0] ?? null,
     lastUpload: pubList.map((c) => c.published.last).sort().at(-1) ?? null,
-    truncated: published.length >= CRATE_LIST_LIMIT || owned.length >= CRATE_LIST_LIMIT,
+    // The list is capped, the pair counts are not.
+    ownedTotal: who.ownedTotal,
+    publishedTotal: who.publishedTotal,
+    truncated: published.length < who.publishedTotal || owned.length < who.ownedTotal,
   };
   return { ...who, kind: label, crates: list, timeline, totals };
 };
@@ -238,42 +249,52 @@ const VERSION_RELEASE_ROW = `
          v.rust_version AS rustVersion, v.unsafe_total AS unsafeTotal, coalesce(v.has_build_script, false) AS hasBuildScript,
          coalesce(v.has_native_code, false) AS hasNativeCode, coalesce(v.vendored_native, false) AS vendoredNative, extra`;
 
-// `sort=date` walks the index in order; downloads / name sort the whole range, so the route gives them the long timeout.
+/** Releases read per request, newest first: sorting or filtering a long range reads every one of them from disk. */
+export const RELEASE_SCAN = 20_000;
+
+// Everything after the index walk (filters, sorts by downloads / name) works on the newest RELEASE_SCAN of the range. A name
+// filter that resolves to few crates starts from them instead and is exact over the whole range.
 // `extra.joined` is true when the crate already existed (a new publisher).
-export const releases = async (read, { kind, source, from, to, q, minDownloads, sort, desc, limit, offset }) => {
+export const releases = async (read, { kind, source, from, to, q, names, minDownloads, sort, desc, limit, offset }) => {
   const dir = desc ? 'DESC' : 'ASC';
-  const params = { from, to, ...nameParams(q), minDownloads: neo4j.int(minDownloads), offset: neo4j.int(offset), limit: neo4j.int(limit + 1) };
-  const filters = (nameExpr, dlExpr) => `AND ${nameFilter(nameExpr)} AND coalesce(${dlExpr}, 0) >= $minDownloads`;
+  const anchor = await anchorNames(read, neo4j.int, q, names);
+  const params = { from, to, ...(anchor ? { q: '', re: null, names: anchor } : nameParams(q)), scan: neo4j.int(RELEASE_SCAN), minDownloads: neo4j.int(minDownloads), offset: neo4j.int(offset), limit: neo4j.int(limit + 1) };
+  const filters = (nameExpr, dlExpr) => `WHERE ${nameFilter(nameExpr)} AND coalesce(${dlExpr}, 0) >= $minDownloads`;
+  const newest = (dateExpr, vars) => (anchor ? `WITH ${vars}` : `WITH ${vars} ORDER BY ${dateExpr} ${sort === 'date' ? dir : 'DESC'} LIMIT $scan WITH ${vars}`);
   let cypher;
   if (kind === 'crates' && source === 'created') {
     const order = { date: 'c.created_at', downloads: 'c.downloads', name: 'c.name' }[sort];
-    cypher = `MATCH (c:Crate) WHERE c.created_at >= datetime($from) AND c.created_at < datetime($to) ${filters('c.name', 'c.downloads')}
+    cypher = `MATCH (c:Crate) WHERE ${anchor ? 'c.name IN $names AND ' : ''}c.created_at >= datetime($from) AND c.created_at < datetime($to)
+      ${newest('c.created_at', 'c')} ${filters('c.name', 'c.downloads')}
       WITH c ORDER BY ${order} ${dir}, c.name SKIP $offset LIMIT $limit
       WITH c, null AS login, toString(c.created_at) AS at, {} AS extra
       ${CRATE_RELEASE_ROW}`;
   } else if (kind === 'crates') {
     const order = { date: 'p.at', downloads: 'c.downloads', name: 'c.name' }[sort];
-    cypher = `MATCH (u:User)-[p:PUBLISHED]->(c:Crate) WHERE p.at >= datetime($from) AND p.at < datetime($to) ${filters('c.name', 'c.downloads')}
+    cypher = `MATCH (u:User)-[p:PUBLISHED]->(c:Crate) WHERE ${anchor ? 'c.name IN $names AND ' : ''}p.at >= datetime($from) AND p.at < datetime($to)
+      ${newest('p.at', 'u, p, c')} ${filters('c.name', 'c.downloads')}
       WITH u, p, c ORDER BY ${order} ${dir}, c.name SKIP $offset LIMIT $limit
       WITH c, u.login AS login, toString(p.at) AS at,
            {uploads: p.versions, last: toString(p.last), joined: p.at > c.created_at + duration({minutes: 1})} AS extra
       ${CRATE_RELEASE_ROW}`;
   } else if (source === 'publisher') {
     const order = { date: 'p.at', downloads: 'v.downloads', name: 'v.name' }[sort];
-    cypher = `MATCH (u:User)-[p:PUBLISHED]->(v:Version) WHERE p.at >= datetime($from) AND p.at < datetime($to) ${filters('v.name', 'v.downloads')}
+    cypher = `${anchor ? 'MATCH (nc:Crate)-[:VERSION_OF]->(v:Version) WHERE nc.name IN $names MATCH (u:User)-[p:PUBLISHED]->(v)' : 'MATCH (u:User)-[p:PUBLISHED]->(v:Version)'} WHERE p.at >= datetime($from) AND p.at < datetime($to)
+      ${newest('p.at', 'u, p, v')} ${filters('v.name', 'v.downloads')}
       WITH u, p, v ORDER BY ${order} ${dir}, v.name, v.version SKIP $offset LIMIT $limit
       WITH v, u.login AS login, toString(p.at) AS at, {} AS extra
       ${VERSION_RELEASE_ROW}`;
   } else {
     const order = { date: 'v.published_at', downloads: 'v.downloads', name: 'v.name' }[sort];
-    cypher = `MATCH (v:Version) WHERE v.published_at >= datetime($from) AND v.published_at < datetime($to) ${filters('v.name', 'v.downloads')}
+    cypher = `MATCH ${anchor ? '(nc:Crate WHERE nc.name IN $names)-[:VERSION_OF]->' : ''}(v:Version) WHERE v.published_at >= datetime($from) AND v.published_at < datetime($to)
+      ${newest('v.published_at', 'v')} ${filters('v.name', 'v.downloads')}
       WITH v ORDER BY ${order} ${dir}, v.name, v.version SKIP $offset LIMIT $limit
       OPTIONAL MATCH (v)<-[:PUBLISHED]-(u:User)
       WITH v, head(collect(u.login)) AS login, toString(v.published_at) AS at, {} AS extra
       ${VERSION_RELEASE_ROW}`;
   }
   const rows = await read(cypher, params);
-  return page(rows, limit);
+  return { ...page(rows, limit), scan: anchor ? null : RELEASE_SCAN };
 };
 
 // Scans the whole range, so the route caches it per range.
@@ -317,10 +338,17 @@ export const busFactor = async (read, { top, limit, offset }) => {
   return page(rows, limit);
 };
 
+/** Most-downloaded crates checked for new owners. */
+const OWNER_ADDITION_CRATES = 20_000;
+
 export const ownerAdditions = async (read, { since, minDownloads, self, limit, offset }) => {
   const rows = await read(
-    `MATCH (o)-[r:OWNS]->(c:Crate)
-     WHERE r.since >= datetime($since) AND coalesce(c.downloads, 0) >= $minDownloads
+    // From the crates down in download order (idx_crate_downloads): a page is full after the first few hundred
+    // crates, while starting from idx_owns_since reads every recent owner's crate to rank it.
+    `MATCH (c:Crate) WHERE c.downloads >= $minDownloads
+     WITH c ORDER BY c.downloads DESC LIMIT $top
+     MATCH (o)-[r:OWNS]->(c)
+     WHERE r.since >= datetime($since)
        AND ($self OR r.added_by IS NULL OR r.added_by <> o.login)
      WITH o, r, c ORDER BY c.downloads DESC, r.since DESC SKIP $offset LIMIT $limit
      RETURN c.name AS name, c.downloads AS downloads, c.num_versions AS numVersions, toString(c.created_at) AS createdAt,
@@ -328,7 +356,7 @@ export const ownerAdditions = async (read, { since, minDownloads, self, limit, o
             COUNT { (c)<-[:OWNS]-() } AS owners, EXISTS { (o)-[:PUBLISHED]->(c) } AS hasPublished,
             CASE WHEN o:User THEN COUNT { (o)-[:PUBLISHED]->(:Crate) } ELSE null END AS ownerPublished,
             CASE WHEN o:User THEN toString(o.created_at) ELSE null END AS ownerCreatedAt`,
-    { since, minDownloads: neo4j.int(minDownloads), self: self === 'include', offset: neo4j.int(offset), limit: neo4j.int(limit + 1) },
+    { since, top: neo4j.int(OWNER_ADDITION_CRATES), minDownloads: neo4j.int(minDownloads), self: self === 'include', offset: neo4j.int(offset), limit: neo4j.int(limit + 1) },
   );
   return page(rows, limit);
 };

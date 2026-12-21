@@ -8,6 +8,8 @@ import {
   HistoryStrip,
   LoadMore,
   pct,
+  PoolSelect,
+  poolNote,
   RowsSelect,
   ScopeSelect,
   SortHeaders,
@@ -16,6 +18,7 @@ import {
   useCrateHistory,
   useDebounced,
   useLeaderboard,
+  versionCount,
   useSort,
   useStats,
   type Column,
@@ -101,7 +104,7 @@ function BuildHistory({ name, versions, onPick }: { name: string; versions: Buil
       }}
       head={
         <>
-          <b>{name}</b> across {versions.length.toLocaleString()} version{versions.length === 1 ? '' : 's'}
+          <b>{name}</b> across {versionCount(versions.length)}
           <span className="muted">
             {' '}
             · {scanned.length.toLocaleString()} scanned · {withScript.length.toLocaleString()} with a build script · bar height = script lines,{' '}
@@ -131,11 +134,12 @@ export function BuildView({ busy, onBusy, onError, onOpenCrate }: Props) {
   const [link, setLink] = useState('');
   const [custom, setCustom] = useState<UnsafeTri>('any');
   const [minLines, setMinLines] = useState(0);
-  const [limit, setLimit] = useState(100);
+  const [limit, setLimit] = useState(50);
+  const [pool, setPool] = useState('');
   const [expanded, setExpanded] = useState<string | null>(null);
 
   const stats = useStats<BuildStats>(api.buildStats, scope, onError);
-  const query = useMemo(() => ({ scope, sort, desc, q: qDebounced, links, link, custom, minLines, limit }), [scope, sort, desc, qDebounced, links, link, custom, minLines, limit]);
+  const query = useMemo(() => ({ scope, pool, sort, desc, q: qDebounced, links, link, custom, minLines, limit }), [scope, pool, sort, desc, qDebounced, links, link, custom, minLines, limit]);
   const board = useLeaderboard<BuildRow, typeof query>(api.buildTop, query, onBusy, onError);
   const { history, ensure } = useCrateHistory<BuildRow>(api.buildCrate, onError);
 
@@ -214,6 +218,7 @@ export function BuildView({ busy, onBusy, onError, onOpenCrate }: Props) {
 
       <div className="unsafe-controls">
         <ScopeSelect scope={scope} onChange={setScope} />
+        <PoolSelect value={pool} scope={scope} onChange={setPool} />
         <NameFilter value={q} onChange={setQ} />
         <TriSelect label="links" value={links} onChange={setLinks} title="Only scripts that declare (or do not declare) package.links" />
         <label className="opt" title="package.links value: exact, or a pattern like z*">
@@ -228,7 +233,7 @@ export function BuildView({ busy, onBusy, onError, onOpenCrate }: Props) {
         <RowsSelect value={limit} onChange={setLimit} />
         <span className="spacer" />
         <span className="muted small">
-          {board.rows.length.toLocaleString()} rows{board.hasMore ? '+' : ''} · {board.elapsed.toLocaleString()} ms
+          {board.rows.length.toLocaleString()} rows{board.hasMore ? '+' : ''} {poolNote(board.pool, qDebounced)} · {board.elapsed.toLocaleString()} ms
         </span>
         <button onClick={copy} disabled={!board.rows.length} title="Copy the shown rows as tab-separated text">
           Copy TSV
@@ -317,7 +322,7 @@ export function BuildView({ busy, onBusy, onError, onOpenCrate }: Props) {
           </tbody>
         </table>
         {board.rows.length === 0 && !busy && (
-          <p className="muted pad">{stats && stats.scanned === 0 ? 'Nothing scanned yet: run painter generate-metadata --job build.' : 'No versions match the filters.'}</p>
+          <p className="muted pad">{stats && stats.scanned === 0 ? 'Nothing scanned yet: run painter generate-metadata --job build.' : board.pool ? `No versions match the filters ${poolNote(board.pool, qDebounced)}; widen “among” to look further.` : 'No versions match the filters.'}</p>
         )}
         <LoadMore hasMore={board.hasMore} busy={busy} limit={limit} onClick={board.loadMore} />
       </div>

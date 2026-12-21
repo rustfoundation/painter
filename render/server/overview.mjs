@@ -18,6 +18,8 @@
 export const OVERVIEW_PARTS = ['deps', 'versions', 'calls', 'dependents'];
 export const OVERVIEW_LIMITS = { deps: 200, versions: 60, calls: 100, dependents: 100 };
 export const OVERVIEW_DEFAULTS = { deps: 60, versions: 12, calls: 40, dependents: 25 };
+/** CALLS edges aggregated for one version; generated crates (the AWS SDKs) have 10^5. Counts are a lower bound past it. */
+const CALL_EDGES_MAX = 5_000;
 
 const OVERVIEW_CYPHER = `
 MATCH (c:Crate {name: $name})
@@ -56,13 +58,15 @@ CALL {
 }
 CALL {
   WITH subject
-  OPTIONAL MATCH (subject)-[:HAS_FN]->(f:Fn)-[k:CALLS]->(s:Symbol)-[:IN]->(ic:Crate) WHERE $wantCalls
+  OPTIONAL MATCH (subject)-[:HAS_FN]->(f:Fn)-[k:CALLS]->(s:Symbol) WHERE $wantCalls
+  WITH f, k, s LIMIT $callEdges
+  OPTIONAL MATCH (s)-[:IN]->(ic:Crate)
   WITH ic, count(k) AS calls, count(DISTINCT f) AS callers, collect(DISTINCT s.name) AS targets
   WHERE ic IS NOT NULL
   WITH ic, calls, callers, size(targets) AS symbols, targets[0..10] AS targets
   ORDER BY calls DESC
   WITH collect({ic: ic, calls: calls, callers: callers, symbols: symbols, targets: targets}) AS items
-  RETURN items[0..$callsLimit] AS calls, size(items) AS callsTotal
+  RETURN items[0..$callsLimit] AS calls, size(items) AS callsTotal, reduce(n = 0, x IN items | n + x.calls) >= $callEdges AS callsPartial
 }
 CALL {
   WITH c
@@ -81,7 +85,7 @@ RETURN c, subject,
         dependentVersions: COUNT { (c)<-[:DEPENDS_ON]-() },
         deps: COUNT { (c)-[:LOD_DEP]->() },
         symbolsCalled: COUNT { (c)<-[:IN]-() }} AS counts,
-       versions, deps, depsTotal, calls, callsTotal, dependents`;
+       versions, deps, depsTotal, calls, callsTotal, callsPartial, dependents`;
 
 // Without a Map build there is no LOD_DEP; sample distinct dependents off DEPENDS_ON instead (stops at the
 // limit, so it is bounded even for serde, but it is not ordered by downloads).
@@ -163,6 +167,7 @@ export async function crateOverview(readGraph, int, opts) {
     versionsLimit: int(limits.versions),
     depsLimit: int(limits.deps),
     callsLimit: int(limits.calls),
+    callEdges: int(CALL_EDGES_MAX),
     dependentsLimit: int(limits.dependents),
   });
   const row = g.rows[0];
@@ -280,6 +285,7 @@ export async function crateOverview(readGraph, int, opts) {
         counts: row.counts,
         depsTotal: row.depsTotal ?? 0,
         callsTotal: row.callsTotal ?? 0,
+        callsPartial: row.callsPartial === true,
         selfCalls,
         dependentsShown: dependents.filter((d) => d.d).length,
         dependentsSource: want('dependents') ? dependentsSource : null,

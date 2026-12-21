@@ -281,14 +281,21 @@ export function PublishersView({ busy, onBusy, onError, onOpenCrate, onOpenUser,
       setHits(null);
       return;
     }
+    const ctl = new AbortController();
     debounce.current = window.setTimeout(() => {
-      api.searchUsers(q).then(setHits).catch(() => setHits(null));
-    }, 150);
-    return () => window.clearTimeout(debounce.current);
+      api
+        .searchUsers(q, 15, ctl.signal)
+        .then((r) => !ctl.signal.aborted && setHits(r))
+        .catch(() => !ctl.signal.aborted && setHits(null));
+    }, 250);
+    return () => {
+      window.clearTimeout(debounce.current);
+      ctl.abort();
+    };
   }, [query]);
 
   const load = useCallback(
-    async (who: string) => {
+    async (who: string, limit?: number) => {
       let l = who.trim();
       if (!l) return;
       setOpen(false);
@@ -297,7 +304,7 @@ export function PublishersView({ busy, onBusy, onError, onOpenCrate, onOpenUser,
         onBusy(true);
         onError(null);
         try {
-          const r = await api.searchUsers(l, 500);
+          const r = await api.searchUsers(l, 200);
           setLogin(null);
           setProfile(null);
           setMatches({ q: l, rows: [...r.users, ...r.teams].sort((a, b) => b.crates + b.owns - (a.crates + a.owns)) });
@@ -316,7 +323,7 @@ export function PublishersView({ busy, onBusy, onError, onOpenCrate, onOpenUser,
       onBusy(true);
       onError(null);
       try {
-        setProfile(await api.publisher(l));
+        setProfile(await api.publisher(l, limit));
       } catch (err) {
         setProfile(null);
         onError(errorMessage(err));
@@ -454,8 +461,13 @@ export function PublishersView({ busy, onBusy, onError, onOpenCrate, onOpenUser,
           <>
             <span className="muted small">
               {fmt(crates.length)} of {fmt(profile.crates.length)} crates · {profile.meta.elapsedMs.toLocaleString()} ms
-              {t?.truncated ? ' · list capped at 5,000' : ''}
+              {t?.truncated ? ` · the most-downloaded of ${fmt(t.ownedTotal)} owned and ${fmt(t.publishedTotal)} published; the totals cover these` : ''}
             </span>
+            {t?.truncated && (
+              <button disabled={busy} onClick={() => void load(profile.login, 5000)} title="Load up to 5,000 crates; slow for the largest accounts">
+                Load all
+              </button>
+            )}
             <button onClick={copy} disabled={!crates.length} title="Copy the shown rows as tab-separated text">
               Copy TSV
             </button>

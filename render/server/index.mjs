@@ -1,13 +1,16 @@
 import express from 'express';
 import neo4j from 'neo4j-driver';
 import path from 'node:path';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { existsSync } from 'node:fs';
 import { config, describeConfig } from './config.mjs';
 import { collectGraph } from './graph.mjs';
-import { calleesOf, callerCrateNames, callersPage, parseCallersQuery, resolveSymbol, searchSymbols, symbolHome } from './callers.mjs';
+import { DEFAULT_FN_CAP, calleesOf, callerCrateNames, callersPage, parseCallersQuery, resolveSymbol, searchSymbols, symbolHome } from './callers.mjs';
 import { crateOverview } from './overview.mjs';
-import { hasWildcard, nameTester, wildcardRegex } from './match.mjs';
+import { hasWildcard, parsePool, wildcardRegex } from './match.mjs';
+import { crateNames } from './names.mjs';
 import { SORTS as UNSAFE_SORTS, unsafeCrate, unsafeDeps, unsafeStats, unsafeTop } from './unsafe.mjs';
 import {
   BUILD_SORTS,
@@ -26,6 +29,8 @@ import {
   nativeTop,
 } from './metadata.mjs';
 import {
+  PROFILE_CRATES,
+  PROFILE_CRATES_MAX,
   RELEASE_SORTS,
   RELEASE_SOURCES,
   busFactor,
@@ -61,11 +66,36 @@ const clampLimit = (value, fallback) => {
   return Math.min(n, config.neo4j.maxRows);
 };
 
+// The request a query runs for. When the client goes away (a newer keystroke, another view) its queries are
+// terminated instead of holding the disk until the timeout. Results shared through a cache run outside a request.
+const requests = new AsyncLocalStorage();
+const shared = (fn) => requests.exit(fn);
+
+const terminateQueries = async (id) => {
+  const session = driver.session({ database: config.neo4j.database });
+  try {
+    await session.run(
+      `SHOW TRANSACTIONS YIELD transactionId AS tx, metaData WHERE metaData.render = $id
+       TERMINATE TRANSACTIONS tx YIELD message RETURN count(*)`,
+      { id },
+    );
+  } catch (err) {
+    log(`terminating an abandoned query failed: ${err.message}`);
+  } finally {
+    await session.close();
+  }
+};
+
+const isTimeout = (err) => /Transaction(TimedOut|\.Terminated)|LockClientStopped/.test(err.code ?? '');
+
 const readGraph = async (cypher, params = {}, { timeoutMs = config.neo4j.queryTimeoutMs } = {}) => {
+  const request = requests.getStore();
+  if (request?.gone) throw Object.assign(new Error('client closed the request'), { status: 499 });
   const session = driver.session({ database: config.neo4j.database, defaultAccessMode: neo4j.session.READ });
+  if (request) request.running += 1;
   try {
     const started = Date.now();
-    const result = await session.executeRead((tx) => tx.run(cypher, params), { timeout: timeoutMs });
+    const result = await session.executeRead((tx) => tx.run(cypher, params), { timeout: timeoutMs, metadata: request ? { render: request.id } : {} });
     const elapsedMs = Date.now() - started;
     // Neo4j 5 can end a timed-out read as an empty stream instead of raising.
     if (result.records.length === 0 && elapsedMs >= timeoutMs * 0.95) {
@@ -75,7 +105,11 @@ const readGraph = async (cypher, params = {}, { timeoutMs = config.neo4j.queryTi
     }
     const graph = collectGraph(result.records);
     return { ...graph, meta: { records: result.records.length, elapsedMs } };
+  } catch (err) {
+    if (isTimeout(err) && !request?.gone) err.timeoutMs = timeoutMs;
+    throw err;
   } finally {
+    if (request) request.running -= 1;
     await session.close();
   }
 };
@@ -85,6 +119,16 @@ app.disable('x-powered-by');
 app.use(express.json({ limit: '256kb' }));
 
 const api = express.Router();
+
+api.use((_req, res, next) => {
+  const request = { id: randomUUID(), running: 0, gone: false };
+  res.on('close', () => {
+    if (res.writableFinished) return;
+    request.gone = true;
+    if (request.running) void terminateQueries(request.id);
+  });
+  requests.run(request, next);
+});
 
 const wrap = (fn) => (req, res, next) => fn(req, res, next).catch(next);
 
@@ -154,9 +198,24 @@ api.post('/stats/refresh', forwardToJobs('POST', '/api/stats/refresh'));
 
 // Suggestions are always partial: CONTAINS on the TEXT index (docker/queries.md), exact and prefix hits first.
 // A query with `*` / `?` is a pattern instead, ranked by downloads.
+// Names come from memory (names.mjs) once loaded; the queries below only serve the first seconds after a start.
+const MATCH_RANK_MAX = 1000;
 const searchCrates = async (input, limit) => {
   const text = String(input ?? '').trim();
   if (!text) return [];
+  shared(() => crateNames.refresh(readRowsPlain)).catch((err) => log(`crate names: load failed: ${err.message}`));
+  if (crateNames.ready && !hasWildcard(text)) return crateNames.suggest(text, limit);
+  if (crateNames.ready) {
+    const names = crateNames.match(text, MATCH_RANK_MAX + 1);
+    const few = names.length <= MATCH_RANK_MAX;
+    // Many matches: walking the downloads index finds the top few after a short prefix.
+    return readGraph(
+      few
+        ? `MATCH (c:Crate) WHERE c.name IN $names RETURN c.name AS name ORDER BY coalesce(c.downloads, 0) DESC, c.name LIMIT $limit`
+        : `MATCH (c:Crate) WHERE c.downloads IS NOT NULL WITH c ORDER BY c.downloads DESC WHERE c.name =~ $re RETURN c.name AS name LIMIT $limit`,
+      { ...(few ? { names } : { re: wildcardRegex(text) }), limit: neo4j.int(limit) },
+    ).then((g) => g.rows.map((r) => r.name));
+  }
   if (hasWildcard(text)) {
     return readGraph(
       `MATCH (c:Crate) WHERE c.name =~ $re
@@ -183,6 +242,7 @@ const resolveCrateName = async (input) => {
   if (hasWildcard(q)) return (await searchCrates(q, 1))[0] ?? null;
   const exact = await readGraph(`MATCH (c:Crate) WHERE c.name IN $names RETURN c.name AS name LIMIT 1`, { names: [...new Set([q, q.toLowerCase()])] });
   if (exact.rows.length) return exact.rows[0].name;
+  if (crateNames.ready) return crateNames.fold(q);
   const folded = await readGraph(`MATCH (c:Crate) WHERE toLower(c.name) = $q RETURN c.name AS name LIMIT 1`, { q: q.toLowerCase() });
   return folded.rows[0]?.name ?? null;
 };
@@ -200,6 +260,9 @@ api.get(
     res.json({ names: await searchCrates(q, limit) });
   }),
 );
+
+/** CALLS edges aggregated for one node: a popular crate is called by millions, so counts past this are a sample. */
+const CALL_EDGES_MAX = 5000;
 
 // Calls are too dense to draw, so collapse them to one edge per (Version, Crate).
 const aggregatedInvokes = (fromId, toId, count, targets) => ({
@@ -222,7 +285,8 @@ api.get(
     const deps = req.query.deps !== 'false';
     const invokes = req.query.invokes !== 'false';
     const dependents = req.query.dependents === 'true';
-    const limit = neo4j.int(clampLimit(req.query.limit, 200));
+    const limit = neo4j.int(Math.min(clampLimit(req.query.limit, 100), 500));
+    const callEdges = neo4j.int(CALL_EDGES_MAX);
 
     // db.rs creates (Crate)-[:VERSION_OF]->(Version) but the README says the reverse.
     const g = await readGraph(
@@ -243,14 +307,16 @@ api.get(
        }
        CALL {
          WITH v
-         OPTIONAL MATCH (v)-[:HAS_FN]->(:Fn)-[k:CALLS]->(s:Symbol)-[:IN]->(ic:Crate) WHERE $invokes
+         OPTIONAL MATCH (v)-[:HAS_FN]->(:Fn)-[k:CALLS]->(s:Symbol) WHERE $invokes
+         WITH k, s LIMIT $callEdges
+         OPTIONAL MATCH (s)-[:IN]->(ic:Crate)
          WITH ic, count(k) AS n, collect(DISTINCT s.name)[0..10] AS targets
          WHERE ic IS NOT NULL
          WITH ic, n, targets ORDER BY n DESC
          RETURN collect({ic: ic, n: n, targets: targets})[0..$limit] AS invList
        }
        RETURN c, v, vo, depsList, invList`,
-      { name, limit, all: allVersions, deps, invokes },
+      { name, limit, callEdges, all: allVersions, deps, invokes },
     );
 
     if (g.nodes.length === 0) {
@@ -310,7 +376,7 @@ api.post(
     const allowed = ['VERSION_OF', 'DEPENDS_ON', 'INVOKES', 'OWNS', 'PUBLISHED'];
     const requested = Array.isArray(types) && types.length ? types.filter((t) => allowed.includes(t)) : allowed;
     const plain = requested.filter((t) => t !== 'INVOKES');
-    const cap = neo4j.int(clampLimit(limit, 100));
+    const cap = neo4j.int(Math.min(clampLimit(limit, 100), 500));
     const arrow = (body) => (direction === 'out' ? `-[${body}]->` : direction === 'in' ? `<-[${body}]-` : `-[${body}]-`);
 
     const g = plain.length
@@ -328,15 +394,17 @@ api.post(
          CALL {
            WITH n
            MATCH (n:Version)-[:HAS_FN]->(:Fn)-[k:CALLS]->(s:Symbol)-[:IN]->(m:Crate) WHERE $out
+           WITH m, k, s LIMIT $callEdges
            RETURN m, true AS outgoing, count(k) AS cnt, collect(DISTINCT s.name)[0..10] AS targets
            UNION
            WITH n
            MATCH (n:Crate)<-[:IN]-(s:Symbol)<-[k:CALLS]-(:Fn)<-[:HAS_FN]-(m:Version) WHERE $in
+           WITH m, k, s LIMIT $callEdges
            RETURN m, false AS outgoing, count(k) AS cnt, collect(DISTINCT s.name)[0..10] AS targets
          }
          WITH n, m, outgoing, cnt, targets ORDER BY cnt DESC
          RETURN n, m, outgoing, cnt, targets LIMIT $limit`,
-        { id, limit: cap, out: direction !== 'in', in: direction !== 'out' },
+        { id, limit: cap, callEdges: neo4j.int(CALL_EDGES_MAX), out: direction !== 'in', in: direction !== 'out' },
       );
       for (const row of inv.rows) {
         const [from, to] = row.outgoing ? [row.n.id, row.m.id] : [row.m.id, row.n.id];
@@ -353,6 +421,11 @@ api.post(
 // version (`mode=any`, the Map's LOD_DEP edges); `direction=in` walks dependents. `limit` is a node budget.
 const readRowsDeps = (cypher, params) => readGraph(cypher, params, { timeoutMs: config.depsTimeoutMs }).then((g) => g.rows);
 
+const depsOptions = (query) => ({
+  ...parseDepsQuery(query, config),
+  dependentsOf: lodIndex ? (name, limit) => lodIndex.dependentsOf(name, limit) : null,
+});
+
 api.get(
   '/deps/tree',
   wrap(async (req, res) => {
@@ -360,7 +433,7 @@ api.get(
     if (!input) return res.status(400).json({ error: 'crate is required' });
     const name = await resolveCrateName(input);
     if (!name) return res.status(404).json({ error: noCrate(input) });
-    const tree = await depsTree(readRowsDeps, name, parseDepsQuery(req.query, config));
+    const tree = await depsTree(readRowsDeps, name, depsOptions(req.query));
     if (!tree) return res.status(404).json({ error: `no crate named '${name}'` });
     res.json({ ...tree, meta: { ...tree.meta, resolvedName: name, query: input } });
   }),
@@ -371,18 +444,21 @@ api.get(
   wrap(async (req, res) => {
     const name = String(req.query.crate ?? '').trim();
     if (!name) return res.status(400).json({ error: 'crate is required' });
-    const part = await depsExpand(readRowsDeps, name, parseDepsQuery(req.query, config));
+    const part = await depsExpand(readRowsDeps, name, depsOptions(req.query));
     if (!part) return res.status(404).json({ error: `no crate named '${name}'` });
     res.json(part);
   }),
 );
 
-// Callers view (server/callers.mjs): one search box, then callers aggregated per crate.
+// Callers view (server/callers.mjs): one search box, then callers aggregated per crate. Both are cached across
+// requests, so they run outside the request that asked first.
+const readCallers = (cap) => (cypher, params) => shared(() => (cap > DEFAULT_FN_CAP ? readRowsDeps : readRowsPlain)(cypher, params));
+const readShared = (cypher, params) => shared(() => readRowsPlain(cypher, params));
 
 api.get(
   '/symbols/search',
   wrap(async (req, res) => {
-    res.json(await searchSymbols(readRowsPlain, neo4j.int, String(req.query.q ?? ''), { limit: clampLimit(req.query.limit, 30) }));
+    res.json(await searchSymbols(readShared, neo4j.int, String(req.query.q ?? ''), { limit: Math.min(clampLimit(req.query.limit, 30), 100) }));
   }),
 );
 
@@ -400,7 +476,7 @@ api.get(
   wrap(async (req, res) => {
     const opts = parseCallersQuery(req.query);
     if (!opts.name) return res.status(400).json({ error: 'fn is required' });
-    const result = await callersPage(readRowsPlain, neo4j.int, opts);
+    const result = await callersPage(readCallers(opts.cap), neo4j.int, opts);
     if (!result.target.crate && !result.meta.allCrates) {
       const home = await symbolHome(readRowsPlain, opts.name);
       if (!home) return res.status(404).json({ error: `no function named '${opts.name}' in the call graph (calls are only recorded from crate versions painter has exported)` });
@@ -418,7 +494,7 @@ api.get(
   wrap(async (req, res) => {
     const opts = parseCallersQuery(req.query);
     if (!opts.name) return res.status(400).json({ error: 'fn is required' });
-    res.json(await callerCrateNames(readRowsPlain, neo4j.int, opts, { limit: clampLimit(req.query.limit, 12) }));
+    res.json(await callerCrateNames(readCallers(opts.cap), neo4j.int, opts, { limit: clampLimit(req.query.limit, 12) }));
   }),
 );
 
@@ -428,7 +504,7 @@ api.get(
     const name = String(req.query.fn ?? '').trim();
     if (!name) return res.status(400).json({ error: 'fn is required' });
     res.json(
-      await calleesOf(readRowsPlain, {
+      await calleesOf(readRowsPlain, neo4j.int, {
         name,
         crate: String(req.query.crate ?? '').trim() || null,
         version: String(req.query.version ?? '').trim() || null,
@@ -437,14 +513,18 @@ api.get(
   }),
 );
 
+/** Versions offered in a picker, newest first (a few generated crates have thousands). */
+const VERSIONS_MAX = 1000;
+
 api.get(
   '/crates/:name/versions',
   wrap(async (req, res) => {
     const g = await readGraph(
       `MATCH (c:Crate {name: $name})-[:VERSION_OF]-(v:Version)
        RETURN v.version AS version, coalesce(v.latest, false) AS latest, EXISTS { (v)-[:HAS_FN]->() } AS exported
-       ORDER BY v.semver_major DESC, v.semver_minor DESC, v.semver_patch DESC, coalesce(v.semver_pre, '') = '' DESC, v.version DESC`,
-      { name: String(req.params.name) },
+       ORDER BY v.semver_major DESC, v.semver_minor DESC, v.semver_patch DESC, coalesce(v.semver_pre, '') = '' DESC, v.version DESC
+       LIMIT $limit`,
+      { name: String(req.params.name), limit: neo4j.int(VERSIONS_MAX) },
     );
     res.json({ versions: g.rows });
   }),
@@ -495,6 +575,16 @@ const nonNegInt = (v, fallback = 0) => {
   return Number.isFinite(n) && n >= 0 ? n : fallback;
 };
 
+/** Rows per page of a table; the client loads more with `offset`. */
+const pageLimit = (v) => Math.min(clampLimit(v, 50), 500);
+
+/** Bounds of a version board: the crates it ranks (match.mjs), and the long timeout only when that is every crate. */
+const boardSource = (query, scope, indexed = false) => {
+  const pool = indexed && !query.pool ? null : parsePool(query.pool, scope);
+  shared(() => crateNames.refresh(readRowsPlain)).catch((err) => log(`crate names: load failed: ${err.message}`));
+  return { read: pool === null && !indexed ? readRowsSlow : readRows, bounds: { scope, pool, names: crateNames } };
+};
+
 /** Live fallback when no `Stats` node exists: aggregates every version in scope (seconds for `all`), so cache it. */
 const unsafeStatsCache = new Map();
 const UNSAFE_STATS_TTL_MS = 60_000;
@@ -520,19 +610,23 @@ api.get(
     const started = Date.now();
     const sort = Object.hasOwn(UNSAFE_SORTS, String(req.query.sort)) ? String(req.query.sort) : 'total';
     const scope = unsafeScope(req.query.scope);
-    const result = await unsafeTop(readRows, {
-      scope,
+    const desc = req.query.dir !== 'asc';
+    const unfiltered = ['forbids', 'build'].every((k) => unsafeTri(req.query[k]) === 'any') && !nonNegInt(req.query.minLines) && !req.query.q;
+    // The unfiltered most-unsafe order walks idx_unsafe_total and stops at the page, so it can rank every crate.
+    const { read, bounds } = boardSource(req.query, scope, sort === 'total' && desc && unfiltered);
+    const { pool, ...result } = await unsafeTop(read, {
+      ...bounds,
       sort,
-      desc: req.query.dir !== 'asc',
+      desc,
       q: String(req.query.q ?? '').trim(),
       forbids: unsafeTri(req.query.forbids),
       build: unsafeTri(req.query.build),
       minLines: nonNegInt(req.query.minLines),
       minUnsafe: nonNegInt(req.query.minUnsafe),
-      limit: clampLimit(req.query.limit, 100),
+      limit: pageLimit(req.query.limit),
       offset: nonNegInt(req.query.offset),
     });
-    res.json({ ...result, meta: { elapsedMs: Date.now() - started, sort, scope } });
+    res.json({ ...result, meta: { elapsedMs: Date.now() - started, sort, scope, pool } });
   }),
 );
 
@@ -554,7 +648,7 @@ api.get(
       crate,
       version: String(req.query.version ?? '').trim() || null,
       depth: nonNegInt(req.query.depth, 2) || 1,
-      limit: clampLimit(req.query.limit, 50),
+      limit: pageLimit(req.query.limit),
     });
     if (!result) return res.status(404).json({ error: `no ${req.query.version ? `version ${req.query.version}` : 'latest version'} of crate '${crate}'` });
     res.json({ ...result, meta: { elapsedMs: Date.now() - started } });
@@ -563,6 +657,13 @@ api.get(
 
 const metaStatsCache = new Map();
 const META_STATS_TTL_MS = 60_000;
+
+/** One run per key at a time, kept going when the client that asked first leaves: others wait for the same result. */
+const computing = new Map();
+const computeOnce = (key, fn) => {
+  if (!computing.has(key)) computing.set(key, shared(fn).finally(() => computing.delete(key)));
+  return computing.get(key);
+};
 
 const cachedStats = (key, fn) =>
   wrap(async (req, res) => {
@@ -573,7 +674,7 @@ const cachedStats = (key, fn) =>
     const hit = metaStatsCache.get(cacheKey);
     if (hit && Date.now() - hit.at < META_STATS_TTL_MS) return res.json({ ...hit.value, cached: true });
     const started = Date.now();
-    const value = { ...(await fn(readRowsSlow, scope)), elapsedMs: Date.now() - started, computedAt: null, source: 'live' };
+    const value = { ...(await computeOnce(cacheKey, () => fn(readRowsSlow, scope))), elapsedMs: Date.now() - started, computedAt: null, source: 'live' };
     metaStatsCache.set(cacheKey, { at: Date.now(), value });
     res.json({ ...value, cached: false });
   });
@@ -588,8 +689,9 @@ api.get(
     const started = Date.now();
     const sort = sortKey(BUILD_SORTS, req.query.sort, 'lines');
     const scope = unsafeScope(req.query.scope);
-    const result = await buildTop(readRows, {
-      scope,
+    const { read, bounds } = boardSource(req.query, scope);
+    const { pool, ...result } = await buildTop(read, {
+      ...bounds,
       sort,
       desc: req.query.dir !== 'asc',
       q: String(req.query.q ?? '').trim(),
@@ -597,18 +699,23 @@ api.get(
       link: String(req.query.link ?? '').trim(),
       custom: unsafeTri(req.query.custom),
       minLines: nonNegInt(req.query.minLines),
-      limit: clampLimit(req.query.limit, 100),
+      limit: pageLimit(req.query.limit),
       offset: nonNegInt(req.query.offset),
     });
-    res.json({ ...result, meta: { elapsedMs: Date.now() - started, sort, scope } });
+    res.json({ ...result, meta: { elapsedMs: Date.now() - started, sort, scope, pool } });
   }),
 );
+
+const LINKS_MAX = 5000;
 
 api.get(
   '/build/links',
   wrap(async (req, res) => {
     const started = Date.now();
-    const rows = await buildLinks(readRows, unsafeScope(req.query.scope), clampLimit(req.query.limit, 50));
+    const scope = unsafeScope(req.query.scope);
+    // Every version that declares `links`, whatever the limit: aggregated once, then sliced.
+    const { all } = await cachedRegistry(`links:${scope}`, async (read) => ({ all: await buildLinks(read, scope, LINKS_MAX) }));
+    const rows = all.slice(0, Math.min(clampLimit(req.query.limit, 50), LINKS_MAX));
     res.json({ rows, meta: { elapsedMs: Date.now() - started } });
   }),
 );
@@ -632,8 +739,9 @@ api.get(
     const sort = sortKey(NATIVE_SORTS, req.query.sort, 'lines');
     const scope = unsafeScope(req.query.scope);
     const lang = String(req.query.lang ?? '').trim().toLowerCase();
-    const result = await nativeTop(readRows, {
-      scope,
+    const { read, bounds } = boardSource(req.query, scope);
+    const { pool, ...result } = await nativeTop(read, {
+      ...bounds,
       sort,
       desc: req.query.dir !== 'asc',
       q: String(req.query.q ?? '').trim(),
@@ -641,10 +749,10 @@ api.get(
       prebuilt: unsafeTri(req.query.prebuilt),
       lang: NATIVE_LANGS.has(lang) ? lang : '',
       minLines: nonNegInt(req.query.minLines),
-      limit: clampLimit(req.query.limit, 100),
+      limit: pageLimit(req.query.limit),
       offset: nonNegInt(req.query.offset),
     });
-    res.json({ ...result, meta: { elapsedMs: Date.now() - started, sort, scope } });
+    res.json({ ...result, meta: { elapsedMs: Date.now() - started, sort, scope, pool } });
   }),
 );
 
@@ -665,18 +773,19 @@ api.get(
     const sort = sortKey(DIFF_SORTS, req.query.sort, 'churn');
     const scope = unsafeScope(req.query.scope);
     const firsts = ['exclude', 'include', 'only'].includes(String(req.query.firsts)) ? String(req.query.firsts) : 'exclude';
-    const result = await diffTop(readRows, {
-      scope,
+    const { read, bounds } = boardSource(req.query, scope);
+    const { pool, ...result } = await diffTop(read, {
+      ...bounds,
       sort,
       desc: req.query.dir !== 'asc',
       q: String(req.query.q ?? '').trim(),
       firsts,
       approximate: unsafeTri(req.query.approximate),
       minChurn: nonNegInt(req.query.minChurn),
-      limit: clampLimit(req.query.limit, 100),
+      limit: pageLimit(req.query.limit),
       offset: nonNegInt(req.query.offset),
     });
-    res.json({ ...result, meta: { elapsedMs: Date.now() - started, sort, scope, firsts } });
+    res.json({ ...result, meta: { elapsedMs: Date.now() - started, sort, scope, pool, firsts } });
   }),
 );
 
@@ -714,7 +823,7 @@ const cachedRegistry = async (key, fn, statsId = null) => {
   const hit = registryCache.get(key);
   if (hit && Date.now() - hit.at < REGISTRY_CACHE_TTL_MS) return { ...hit.value, cached: true };
   const started = Date.now();
-  const value = { ...(await fn(readRowsSlow)), elapsedMs: Date.now() - started, computedAt: null, source: 'live' };
+  const value = { ...(await computeOnce(`registry:${key}`, () => fn(readRowsSlow))), elapsedMs: Date.now() - started, computedAt: null, source: 'live' };
   registryCache.set(key, { at: Date.now(), value });
   return { ...value, cached: false };
 };
@@ -740,7 +849,7 @@ api.get(
   wrap(async (req, res) => {
     const started = Date.now();
     const login = String(req.params.login).trim();
-    const profile = await userProfile(readRows, login);
+    const profile = await userProfile(readRows, login, Math.min(PROFILE_CRATES_MAX, nonNegInt(req.query.limit) || PROFILE_CRATES));
     if (!profile) return res.status(404).json({ error: `no user or team with login '${login}'` });
     res.json({ ...profile, meta: { elapsedMs: Date.now() - started } });
   }),
@@ -760,23 +869,24 @@ const releaseArgs = (query) => {
   return { kind, source, ...dateRange(query.from, query.to, kind === 'crates' ? 30 : 7) };
 };
 
-// Sorting by anything but the date materialises the whole range, so it gets the long timeout.
 api.get(
   '/releases',
   wrap(async (req, res) => {
     const started = Date.now();
     const args = releaseArgs(req.query);
     const sort = RELEASE_SORTS.includes(String(req.query.sort)) ? String(req.query.sort) : 'date';
-    const result = await releases(sort === 'date' ? readRows : readRowsSlow, {
+    const result = await releases(readRows, {
       ...args,
+      names: crateNames,
       sort,
       desc: req.query.dir !== 'asc',
       q: String(req.query.q ?? '').trim(),
       minDownloads: nonNegInt(req.query.minDownloads),
-      limit: clampLimit(req.query.limit, 100),
+      limit: pageLimit(req.query.limit),
       offset: nonNegInt(req.query.offset),
     });
-    res.json({ ...result, meta: { ...args, sort, elapsedMs: Date.now() - started } });
+    const { scan, ...page } = result;
+    res.json({ ...page, meta: { ...args, sort, scan, elapsedMs: Date.now() - started } });
   }),
 );
 
@@ -788,14 +898,14 @@ api.get(
   }),
 );
 
-const topN = (v) => Math.min(50_000, Math.max(100, nonNegInt(v, 2000) || 2000));
+const topN = (v) => Math.min(20_000, Math.max(100, nonNegInt(v, 1000) || 1000));
 
 api.get(
   '/supply/bus-factor',
   wrap(async (req, res) => {
     const started = Date.now();
     const top = topN(req.query.top);
-    const result = await busFactor(readRowsSlow, { top, limit: clampLimit(req.query.limit, 100), offset: nonNegInt(req.query.offset) });
+    const result = await busFactor(readRowsSlow, { top, limit: pageLimit(req.query.limit), offset: nonNegInt(req.query.offset) });
     res.json({ ...result, meta: { top, elapsedMs: Date.now() - started } });
   }),
 );
@@ -807,7 +917,7 @@ api.get(
     const since = parseInstant(req.query.since, new Date(Date.now() - 180 * 86_400_000).toISOString());
     const self = req.query.self === 'include' ? 'include' : 'exclude';
     const minDownloads = nonNegInt(req.query.minDownloads, 100_000);
-    const result = await ownerAdditions(readRowsSlow, { since, minDownloads, self, limit: clampLimit(req.query.limit, 100), offset: nonNegInt(req.query.offset) });
+    const result = await ownerAdditions(readRowsSlow, { since, minDownloads, self, limit: pageLimit(req.query.limit), offset: nonNegInt(req.query.offset) });
     res.json({ ...result, meta: { since, minDownloads, self, elapsedMs: Date.now() - started } });
   }),
 );
@@ -817,7 +927,7 @@ api.get(
   wrap(async (req, res) => {
     const started = Date.now();
     const top = topN(req.query.top);
-    const result = await newUploaders(readRowsSlow, { top, limit: clampLimit(req.query.limit, 100), offset: nonNegInt(req.query.offset) });
+    const result = await newUploaders(readRowsSlow, { top, limit: pageLimit(req.query.limit), offset: nonNegInt(req.query.offset) });
     res.json({ ...result, meta: { top, elapsedMs: Date.now() - started } });
   }),
 );
@@ -924,11 +1034,20 @@ api.get(
   }),
 );
 
+// Count store minus an index scan: `lod_x IS NULL` has no index and read every crate (20 s cold) per status poll.
+let unpositionedCache = { at: 0, n: null };
+const unpositionedCrates = async () => {
+  if (Date.now() - unpositionedCache.at < 60_000) return unpositionedCache.n;
+  const g = await readGraph(`CALL { MATCH (c:Crate) RETURN count(c) AS total } CALL { MATCH (c:Crate) WHERE c.lod_x IS NOT NULL RETURN count(c) AS placed } RETURN total - placed AS n`);
+  unpositionedCache = { at: Date.now(), n: g.rows[0]?.n ?? null };
+  return unpositionedCache.n;
+};
+
 api.get(
   '/lod/status',
   wrap(async (_req, res) => {
     const meta = (await readGraph(`MATCH (m:LodMeta {id: 'default'}) RETURN properties(m) AS m`)).rows[0]?.m ?? null;
-    const unpositioned = (await readGraph(`MATCH (c:Crate) WHERE c.lod_x IS NULL RETURN count(c) AS n`)).rows[0]?.n ?? null;
+    const unpositioned = await unpositionedCrates();
     // A build run elsewhere (CLI, another instance) changes built_at.
     const dbBuiltAt = meta?.built_at ? String(meta.built_at) : null;
     const idxBuiltAt = lodIndex?.meta?.built_at ? String(lodIndex.meta.built_at) : null;
@@ -1018,18 +1137,21 @@ app.use('/api', api);
 
 // eslint-disable-next-line no-unused-vars
 app.use('/api', (err, _req, res, _next) => {
+  if (res.destroyed) return;
   const status =
     err.status && Number.isInteger(err.status)
       ? err.status
       : err.type === 'entity.parse.failed'
       ? 400
-      : err.code === 'Neo.ClientError.Transaction.TransactionTimedOut'
+      : isTimeout(err)
         ? 504
         : err.code?.startsWith('Neo.ClientError')
           ? 400
           : 500;
   log(`api error ${status}: ${err.code ?? ''} ${err.message}`);
-  res.status(status).json({ error: err.message, code: err.code ?? null });
+  // The driver's own text for a timeout ("retry your operation") says neither what happened nor what helps.
+  const error = err.timeoutMs ? `the database did not answer within ${Math.round(err.timeoutMs / 1000)} s; retry (the second read is faster) or narrow the query` : err.message;
+  res.status(status).json({ error, code: err.code ?? null });
 });
 
 // In development Vite serves the frontend and proxies /api, so dist may not exist.
@@ -1054,6 +1176,8 @@ const server = app.listen(config.port, config.host, () => {
 // The compose stack may start the database slower than this container; /api/health reports the real state.
 waitForNeo4j(driver, config, log)
   .then(() => {
+    const loadNames = () => crateNames.refresh(readRowsPlain).catch((err) => log(`crate names: load failed: ${err.message}`));
+    void loadNames().then(() => crateNames.ready && log(`crate names: ${crateNames.names.length.toLocaleString()} in memory`));
     if (config.jobsUrl) return log(`stats: served from Stats nodes, refreshes forwarded to ${config.jobsUrl}`);
     // Label scan of every version (tens of seconds under import load): warm the cache for the first Publishers visit.
     cachedRegistry('stats', registryStats, 'registry')

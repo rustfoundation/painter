@@ -22,6 +22,8 @@ export interface OverviewMeta {
   counts: NodeCounts;
   depsTotal: number;
   callsTotal: number;
+  /** The crate has more calls than the server reads: call counts are a lower bound. */
+  callsPartial?: boolean;
   selfCalls: number;
   dependentsShown: number;
   dependentsSource: 'lod' | 'sample' | null;
@@ -201,9 +203,9 @@ export interface CallersQuery {
   versions: string[] | null;
   /** Walk only these versions of this crate (the symbol is a monomorphised copy inside them). */
   local?: { crate: string; versions: string[] } | null;
-  /** Calling functions to expand (server default 15,000; raise to see every caller of a hot symbol). */
+  /** Calling functions to expand (server default 2,000; raise to see every caller of a hot symbol). */
   cap?: number;
-  /** Page of caller crates (server default 0 / 100, limit <= 500). */
+  /** Page of caller crates (server default 0 / 50, limit <= 500). */
   offset?: number;
   limit?: number;
   sort?: CallerSort;
@@ -226,7 +228,7 @@ const callersParams = (q: CallersQuery) => {
 export interface CalleesResult {
   from: { crate: string; version: string } | null;
   callees: { crate: string; downloads: number; functions: { name: string; copies: number; calls: number }[] }[];
-  meta: { crates: number; functions: number; elapsedMs: number };
+  meta: { crates: number; functions: number; truncated?: boolean; elapsedMs: number };
 }
 
 export interface CrateVersion {
@@ -373,6 +375,8 @@ export interface UnsafeStats extends StatsMeta {
 
 export interface UnsafeTopQuery {
   scope: UnsafeScope;
+  /** Most-downloaded crates to rank: a number, 'all', or '' for the server default. */
+  pool: string;
   sort: UnsafeSort;
   desc: boolean;
   q: string;
@@ -387,7 +391,7 @@ export interface UnsafeTopQuery {
 export interface UnsafeTopResult {
   rows: UnsafeRow[];
   hasMore: boolean;
-  meta: { elapsedMs: number; sort: UnsafeSort; scope: UnsafeScope };
+  meta: { elapsedMs: number; sort: UnsafeSort; scope: UnsafeScope; pool: number | null };
 }
 
 export interface UnsafeDepsResult {
@@ -417,6 +421,8 @@ export interface UnsafeDepsResult {
     hasBuildScript: boolean;
     scanned: boolean;
   }[];
+  /** The walk stopped at the server's crate cap: the sums are a lower bound. */
+  truncated?: boolean;
   meta: { elapsedMs: number };
 }
 
@@ -466,6 +472,8 @@ export interface BuildStats extends StatsMeta {
 
 export interface BuildTopQuery {
   scope: UnsafeScope;
+  /** Most-downloaded crates to rank: a number, 'all', or '' for the server default. */
+  pool: string;
   sort: BuildSort;
   desc: boolean;
   q: string;
@@ -528,6 +536,8 @@ export interface NativeStats extends StatsMeta {
 
 export interface NativeTopQuery {
   scope: UnsafeScope;
+  /** Most-downloaded crates to rank: a number, 'all', or '' for the server default. */
+  pool: string;
   sort: NativeSort;
   desc: boolean;
   q: string;
@@ -595,6 +605,8 @@ export interface DiffStats extends StatsMeta {
 
 export interface DiffTopQuery {
   scope: UnsafeScope;
+  /** Most-downloaded crates to rank: a number, 'all', or '' for the server default. */
+  pool: string;
   sort: DiffSort;
   desc: boolean;
   q: string;
@@ -672,6 +684,9 @@ export interface PublisherProfile {
     published: number;
     uploads: number;
     owned: number;
+    /** Crates owned / published in the graph; `owned` / `published` count the loaded ones. */
+    ownedTotal: number;
+    publishedTotal: number;
     ownedDownloads: number;
     publishedDownloads: number;
     soleOwner: number;
@@ -774,7 +789,7 @@ export interface ReleasesQuery {
 export interface ReleasesResult {
   rows: ReleaseRow[];
   hasMore: boolean;
-  meta: { kind: ReleaseKind; source: ReleaseSource; from: string; to: string; sort: ReleaseSort; elapsedMs: number };
+  meta: { kind: ReleaseKind; source: ReleaseSource; from: string; to: string; sort: ReleaseSort; elapsedMs: number; /** Newest releases of the range that were ranked / filtered; null = the whole range. */ scan: number | null };
 }
 
 export interface ReleasesHistogram {
@@ -868,7 +883,7 @@ export interface VersionPublisher {
 export interface TopResult<Row, Sort> {
   rows: Row[];
   hasMore: boolean;
-  meta: { elapsedMs: number; sort: Sort; scope: UnsafeScope };
+  meta: { elapsedMs: number; sort: Sort; scope: UnsafeScope; pool: number | null };
 }
 
 export interface Stats extends StatsMeta {
@@ -987,10 +1002,11 @@ export const api = {
     return request<CalleesResult>(`/api/symbols/callees?${params}`);
   },
   unsafeStats: (scope: UnsafeScope) => request<UnsafeStats>(`/api/unsafe/stats?scope=${scope}`),
-  unsafeTop: (q: UnsafeTopQuery) =>
+  unsafeTop: (q: UnsafeTopQuery, signal?: AbortSignal) =>
     request<UnsafeTopResult>(
       `/api/unsafe/top?${new URLSearchParams({
         scope: q.scope,
+        pool: q.pool,
         sort: q.sort,
         dir: q.desc ? 'desc' : 'asc',
         q: q.q,
@@ -1001,6 +1017,7 @@ export const api = {
         limit: String(q.limit),
         offset: String(q.offset),
       })}`,
+      { signal },
     ),
   unsafeCrate: (name: string) => request<{ name: string; versions: UnsafeRow[] }>(`/api/unsafe/crate/${encodeURIComponent(name)}`).then((r) => r.versions),
   unsafeDeps: (crate: string, version: string | null, depth: number, limit: number) => {
@@ -1009,10 +1026,11 @@ export const api = {
     return request<UnsafeDepsResult>(`/api/unsafe/deps?${params}`);
   },
   buildStats: (scope: UnsafeScope) => request<BuildStats>(`/api/build/stats?scope=${scope}`),
-  buildTop: (q: BuildTopQuery) =>
+  buildTop: (q: BuildTopQuery, signal?: AbortSignal) =>
     request<TopResult<BuildRow, BuildSort>>(
       `/api/build/top?${new URLSearchParams({
         scope: q.scope,
+        pool: q.pool,
         sort: q.sort,
         dir: q.desc ? 'desc' : 'asc',
         q: q.q,
@@ -1023,15 +1041,17 @@ export const api = {
         limit: String(q.limit),
         offset: String(q.offset),
       })}`,
+      { signal },
     ),
   buildLinks: (scope: UnsafeScope, limit = 50) =>
     request<{ rows: LinksRow[]; meta: { elapsedMs: number } }>(`/api/build/links?scope=${scope}&limit=${limit}`).then((r) => r.rows),
   buildCrate: (name: string) => request<{ name: string; versions: BuildRow[] }>(`/api/build/crate/${encodeURIComponent(name)}`).then((r) => r.versions),
   nativeStats: (scope: UnsafeScope) => request<NativeStats>(`/api/native/stats?scope=${scope}`),
-  nativeTop: (q: NativeTopQuery) =>
+  nativeTop: (q: NativeTopQuery, signal?: AbortSignal) =>
     request<TopResult<NativeRow, NativeSort>>(
       `/api/native/top?${new URLSearchParams({
         scope: q.scope,
+        pool: q.pool,
         sort: q.sort,
         dir: q.desc ? 'desc' : 'asc',
         q: q.q,
@@ -1042,13 +1062,15 @@ export const api = {
         limit: String(q.limit),
         offset: String(q.offset),
       })}`,
+      { signal },
     ),
   nativeCrate: (name: string) => request<{ name: string; versions: NativeRow[] }>(`/api/native/crate/${encodeURIComponent(name)}`).then((r) => r.versions),
   diffStats: (scope: UnsafeScope) => request<DiffStats>(`/api/diffs/stats?scope=${scope}`),
-  diffTop: (q: DiffTopQuery) =>
+  diffTop: (q: DiffTopQuery, signal?: AbortSignal) =>
     request<TopResult<DiffRow, DiffSort> & { meta: { firsts: DiffFirsts } }>(
       `/api/diffs/top?${new URLSearchParams({
         scope: q.scope,
+        pool: q.pool,
         sort: q.sort,
         dir: q.desc ? 'desc' : 'asc',
         q: q.q,
@@ -1058,14 +1080,16 @@ export const api = {
         limit: String(q.limit),
         offset: String(q.offset),
       })}`,
+      { signal },
     ),
   diffCrate: (name: string) => request<{ name: string; versions: DiffRow[] }>(`/api/diffs/crate/${encodeURIComponent(name)}`).then((r) => r.versions),
   diffVersion: (crate: string, version: string) => request<DiffVersion>(`/api/diffs/version?${new URLSearchParams({ crate, version })}`),
   registryStats: () => request<RegistryStats>('/api/registry/stats'),
-  searchUsers: (q: string, limit = 15) => request<{ users: UserHit[]; teams: UserHit[] }>(`/api/publishers/search?${new URLSearchParams({ q, limit: String(limit) })}`),
-  publisher: (login: string) => request<PublisherProfile>(`/api/publishers/user/${encodeURIComponent(login)}`),
+  searchUsers: (q: string, limit = 15, signal?: AbortSignal) =>
+    request<{ users: UserHit[]; teams: UserHit[] }>(`/api/publishers/search?${new URLSearchParams({ q, limit: String(limit) })}`, { signal }),
+  publisher: (login: string, limit?: number) => request<PublisherProfile>(`/api/publishers/user/${encodeURIComponent(login)}${limit ? `?limit=${limit}` : ''}`),
   publisherLeaderboards: () => request<PublisherLeaderboards>('/api/publishers/leaderboards'),
-  releases: (q: ReleasesQuery) =>
+  releases: (q: ReleasesQuery, signal?: AbortSignal) =>
     request<ReleasesResult>(
       `/api/releases?${new URLSearchParams({
         kind: q.kind,
@@ -1079,17 +1103,19 @@ export const api = {
         limit: String(q.limit),
         offset: String(q.offset),
       })}`,
+      { signal },
     ),
   releasesHistogram: (kind: ReleaseKind, source: ReleaseSource, from: string, to: string) =>
     request<ReleasesHistogram>(`/api/releases/histogram?${new URLSearchParams({ kind, source, from, to })}`),
-  busFactor: (q: { top: number; limit: number; offset: number }) =>
-    request<SupplyResult<BusFactorRow>>(`/api/supply/bus-factor?${new URLSearchParams({ top: String(q.top), limit: String(q.limit), offset: String(q.offset) })}`),
-  ownerAdditions: (q: { since: string; minDownloads: number; self: 'exclude' | 'include'; limit: number; offset: number }) =>
+  busFactor: (q: { top: number; limit: number; offset: number }, signal?: AbortSignal) =>
+    request<SupplyResult<BusFactorRow>>(`/api/supply/bus-factor?${new URLSearchParams({ top: String(q.top), limit: String(q.limit), offset: String(q.offset) })}`, { signal }),
+  ownerAdditions: (q: { since: string; minDownloads: number; self: 'exclude' | 'include'; limit: number; offset: number }, signal?: AbortSignal) =>
     request<SupplyResult<OwnerAdditionRow>>(
       `/api/supply/owner-additions?${new URLSearchParams({ since: q.since, minDownloads: String(q.minDownloads), self: q.self, limit: String(q.limit), offset: String(q.offset) })}`,
+      { signal },
     ),
-  newUploaders: (q: { top: number; limit: number; offset: number }) =>
-    request<SupplyResult<NewUploaderRow>>(`/api/supply/new-uploaders?${new URLSearchParams({ top: String(q.top), limit: String(q.limit), offset: String(q.offset) })}`),
+  newUploaders: (q: { top: number; limit: number; offset: number }, signal?: AbortSignal) =>
+    request<SupplyResult<NewUploaderRow>>(`/api/supply/new-uploaders?${new URLSearchParams({ top: String(q.top), limit: String(q.limit), offset: String(q.offset) })}`, { signal }),
   crateRegistry: (name: string) => request<CrateRegistry>(`/api/registry/crate/${encodeURIComponent(name)}`),
   versionPublisher: (crate: string, version: string) => request<VersionPublisher>(`/api/registry/version?${new URLSearchParams({ crate, version })}`),
   expand: (id: string, direction: 'in' | 'out' | 'both', types: ExpandType[], limit = 100) =>

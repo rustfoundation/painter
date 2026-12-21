@@ -110,15 +110,20 @@ const SCOPED_SEARCH = `
   MATCH (t:Crate) WHERE t.name IN $names
   MATCH (t)<-[:IN]-(s:Symbol)
   WHERE $q = '' OR s.name CONTAINS $q
+  WITH t, s LIMIT $scan
   WITH t, s, COUNT { (s)<-[:CALLS]-() } AS calls
   ORDER BY s.name ENDS WITH $tail DESC, calls DESC, size(s.name)
   RETURN t.name AS crate, s.name AS name, calls LIMIT $limit`;
 
-// TEXT index idx_symbol_name_text makes CONTAINS an index scan; the scan cap keeps a common word
-// (`new`, `fmt`) from walking all 4.6M symbols before ranking.
+// TEXT index idx_symbol_name_text makes CONTAINS and ENDS WITH index scans; ranking a hit reads its node from
+// disk, so the scan cap keeps a common word (`new`, `fmt`) from reading millions. Names that end with the
+// query are what is usually meant (`Client::new`), so they get their own share of the cap.
 const GLOBAL_SEARCH = `
-  MATCH (s:Symbol) WHERE s.name CONTAINS $q
-  WITH s LIMIT $scan
+  CALL {
+    MATCH (s:Symbol) WHERE s.name ENDS WITH $q RETURN s LIMIT $scan
+    UNION
+    MATCH (s:Symbol) WHERE s.name CONTAINS $q RETURN s LIMIT $scan
+  }
   WITH s, COUNT { (s)<-[:CALLS]-() } AS calls
   ORDER BY s.name ENDS WITH $tail DESC, calls DESC, size(s.name)
   LIMIT $limit
@@ -130,8 +135,7 @@ const CRATE_PREFIX = `
   WITH c ORDER BY size(c.name), c.name LIMIT $limit
   RETURN c.name AS name`;
 
-// A crate holds at most a few thousand called symbols (syn ~3.1k), so the regex walks them all;
-// `$scan` only bounds the matches ranked.
+// The regex walks every called symbol of the crate (a few thousand at most); `$scan` bounds the matches ranked.
 const SCOPED_PATTERN = `
   MATCH (t:Crate) WHERE t.name IN $names
   MATCH (t)<-[:IN]-(s:Symbol)
@@ -160,38 +164,40 @@ const EXACT_SYMBOL = `
 
 /** Shortest literal a global pattern needs, so it seeds from the TEXT index instead of scanning. */
 export const MIN_PATTERN_LITERAL = 3;
-const SEARCH_SCAN = 1500;
-const SCOPED_PATTERN_SCAN = 5000;
+const SEARCH_SCAN = 300;
+const SCOPED_SCAN = 600;
+/** A pattern is typed out and submitted rather than suggested per keystroke, so it may look further. */
+const PATTERN_SCAN = 1500;
 
 const patternHint = `a pattern needs a run of at least ${MIN_PATTERN_LITERAL} plain characters to search from (e.g. serde_json::*from_str or *::from_str)`;
 
 /** Symbols matching a wildcard query, most callers first. */
-const searchPattern = async (read, int, text, { limit, scan }) => {
+const searchPattern = async (read, int, text, { limit }) => {
   const sep = text.indexOf('::');
   const head = sep > 0 ? text.slice(0, sep) : '';
   if (head && !hasWildcard(head)) {
     const re = wildcardRegex(normCrate(head) + text.slice(sep));
-    const symbols = await read(SCOPED_PATTERN, { names: crateSpellings(head), re, scan: int(SCOPED_PATTERN_SCAN), limit: int(limit) });
+    const symbols = await read(SCOPED_PATTERN, { names: crateSpellings(head), re, scan: int(SCOPED_SCAN), limit: int(limit) });
     return { symbols, crates: [], scope: head, pattern: true };
   }
   const lit = longestLiteral(text);
   if (lit.length < MIN_PATTERN_LITERAL) return { symbols: [], crates: [], scope: null, pattern: true, hint: patternHint };
-  const symbols = await read(GLOBAL_PATTERN, { lit, re: wildcardRegex(text), scan: int(scan), limit: int(limit) });
-  return { symbols, crates: [], scope: null, pattern: true, seed: lit, scan };
+  const symbols = await read(GLOBAL_PATTERN, { lit, re: wildcardRegex(text), scan: int(PATTERN_SCAN), limit: int(limit) });
+  return { symbols, crates: [], scope: null, pattern: true, seed: lit, scan: PATTERN_SCAN };
 };
 
-export const searchSymbols = async (read, int, q, { limit = 30, scan = SEARCH_SCAN } = {}) => {
+const searchSymbolsLive = async (read, int, q, { limit, scan }) => {
   const started = Date.now();
   const text = q.trim();
   if (!text) return { symbols: [], crates: [], scope: null, elapsedMs: 0 };
-  if (hasWildcard(text)) return { ...(await searchPattern(read, int, text, { limit, scan })), elapsedMs: Date.now() - started };
+  if (hasWildcard(text)) return { ...(await searchPattern(read, int, text, { limit })), elapsedMs: Date.now() - started };
   const sep = text.indexOf('::');
   const tail = text.split('::').pop();
   if (sep > 0) {
     const head = text.slice(0, sep);
     const rest = text.slice(sep + 2);
-    const scoped = await read(SCOPED_SEARCH, { names: crateSpellings(head), q: rest, tail, limit: int(limit) });
-    if (scoped.length || rest === '') return { symbols: scoped, crates: [], scope: head, elapsedMs: Date.now() - started };
+    const scoped = await read(SCOPED_SEARCH, { names: crateSpellings(head), q: rest, tail, scan: int(SCOPED_SCAN), limit: int(limit) });
+    if (scoped.length || rest === '') return { symbols: scoped, crates: [], scope: head, scan: SCOPED_SCAN, elapsedMs: Date.now() - started };
   }
   const [symbols, crates] = await Promise.all([
     read(GLOBAL_SEARCH, { q: text, tail, scan: int(scan), limit: int(limit) }),
@@ -202,6 +208,11 @@ export const searchSymbols = async (read, int, q, { limit = 30, scan = SEARCH_SC
   ]);
   return { symbols, crates, scope: null, elapsedMs: Date.now() - started };
 };
+
+/** Suggestions, cached like the caller aggregates: typing and deleting asks for the same prefixes again. */
+const searches = new Map();
+export const searchSymbols = async (read, int, q, { limit = 30, scan = SEARCH_SCAN } = {}) =>
+  cachedPromise(searches, SEARCH_CACHE_SIZE, JSON.stringify([q.trim(), limit, scan]), () => searchSymbolsLive(read, int, q, { limit, scan })).promise;
 
 /**
  * What Enter opens without a picked suggestion: plain text only an exact (case-sensitive, it is an
@@ -216,7 +227,7 @@ export const resolveSymbol = async (read, int, q) => {
     const symbol = row ? { name: row.name, crate: row.crate ?? crateOf(row.name), calls: row.calls } : null;
     return { symbol, pattern: false, elapsedMs: Date.now() - started };
   }
-  const r = await searchPattern(read, int, text, { limit: 30, scan: SEARCH_SCAN });
+  const r = await searchPattern(read, int, text, { limit: 30 });
   return { symbol: r.symbols[0] ?? null, pattern: true, matches: r.symbols.length, hint: r.hint ?? null, elapsedMs: Date.now() - started };
 };
 
@@ -230,17 +241,18 @@ export const resolveSymbol = async (read, int, q) => {
 
 /**
  * Default cap on the calling `Fn` nodes expanded for one symbol. Each one is a random read of the
- * Fn and its Version: ~1 s warm but 10-25 s cold per 50k on the production disk, so hot symbols
- * (`serde_json::de::from_str` 48k, `Deserializer::peek_error` 154k) answer from a prefix first and
- * the UI offers to expand the rest (`cap` up to MAX_FN_CAP).
+ * Fn, its Version and that version's dependencies: 1-4 ms cold on the production disk, where the store
+ * is ~9x the page cache. Every symbol answers from a prefix first and the UI offers to expand further
+ * (`cap` up to MAX_FN_CAP; the route gives those requests the long timeout).
  */
-export const DEFAULT_FN_CAP = 15_000;
+export const DEFAULT_FN_CAP = 2_000;
 export const MAX_FN_CAP = 250_000;
 /** Function names returned per caller crate; the rest is `functionCount`. */
 const FUNCTIONS_PER_CRATE = 40;
-export const DEFAULT_PAGE = 100;
+export const DEFAULT_PAGE = 50;
 export const MAX_PAGE = 500;
-const CACHE_SIZE = 20;
+const CACHE_SIZE = 50;
+const SEARCH_CACHE_SIZE = 500;
 const CACHE_TTL_MS = 10 * 60_000;
 export const CALLER_SORTS = ['downloads', 'functions', 'versions', 'crate'];
 
@@ -367,26 +379,26 @@ const aggregateCallers = async (read, int, { name, versions, local, cap }) => {
   return { targetCrate, total, scanned, rejected, rejectedByCrate, callers, names: new Map(), elapsedMs: Date.now() - started };
 };
 
-// Small LRU of aggregate promises: concurrent requests for one key share the query, failures are evicted.
-const aggregates = new Map();
-const cachedAggregate = (key, compute) => {
-  const hit = aggregates.get(key);
+// Small LRUs of promises: concurrent requests for one key share the query, failures are evicted.
+const cachedPromise = (cache, size, key, compute) => {
+  const hit = cache.get(key);
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
-    aggregates.delete(key);
-    aggregates.set(key, hit);
+    cache.delete(key);
+    cache.set(key, hit);
     return { promise: hit.promise, cached: true };
   }
   const entry = { at: Date.now(), promise: compute() };
-  aggregates.delete(key);
-  aggregates.set(key, entry);
-  entry.promise.catch(() => aggregates.get(key) === entry && aggregates.delete(key));
-  while (aggregates.size > CACHE_SIZE) aggregates.delete(aggregates.keys().next().value);
+  cache.delete(key);
+  cache.set(key, entry);
+  entry.promise.catch(() => cache.get(key) === entry && cache.delete(key));
+  while (cache.size > size) cache.delete(cache.keys().next().value);
   return { promise: entry.promise, cached: false };
 };
+const aggregates = new Map();
 
 const aggregateFor = (read, int, { name, versions, local, cap }) => {
   const key = JSON.stringify([name, versions, local && { crate: local.crate, versions: local.versions.slice(0, 200) }, local ? null : cap]);
-  return cachedAggregate(key, () => aggregateCallers(read, int, { name, versions, local, cap }));
+  return cachedPromise(aggregates, CACHE_SIZE, key, () => aggregateCallers(read, int, { name, versions, local, cap }));
 };
 
 const SORT_VALUE = {
@@ -525,13 +537,21 @@ export const symbolHome = (read, name) => read(SYMBOL_HOME, { name }).then((rows
 // ---------------------------------------------------------------------------
 // Callees: what one function calls, in the newest version that defines it (or a chosen one).
 
+/** Compiled copies of a function looked through for the one to show, and callees returned for it. */
+const CALLEE_COPIES = 2_000;
+const CALLEES_MAX = 500;
+
 const CALLEES = `
-  MATCH (s:Symbol {name: $name})<-[:IS]-(f:Fn)<-[:HAS_FN]-(v:Version)
+  MATCH (s:Symbol {name: $name})<-[:IS]-(f:Fn)
+  WITH f LIMIT $copies
+  MATCH (f)<-[:HAS_FN]-(v:Version)
   WHERE ($crate IS NULL OR v.name = $crate) AND ($version IS NULL OR v.version = $version)
   WITH f, v
   ORDER BY coalesce(v.latest, false) DESC, v.semver_major DESC, v.semver_minor DESC, v.semver_patch DESC, v.version DESC
   LIMIT 1
-  MATCH (f)-[c:CALLS]->(cs:Symbol)-[:IN]->(t:Crate)
+  MATCH (f)-[c:CALLS]->(cs:Symbol)
+  WITH v, c, cs LIMIT $max
+  MATCH (cs)-[:IN]->(t:Crate)
   RETURN v.name AS crate, v.version AS version, t.name AS callee, t.downloads AS downloads, cs.name AS name,
          c.copies AS copies, COUNT { (cs)<-[:CALLS]-() } AS calls
   ORDER BY callee, calls DESC, name`;
@@ -539,20 +559,27 @@ const CALLEES = `
 // Same for a generic function, which is never compiled in its own crate, only monomorphised in
 // callers: take the copy in the most-downloaded caller (`from` tells the UI where it came from).
 const CALLEES_ANY = `
-  MATCH (s:Symbol {name: $name})<-[:IS]-(f:Fn)<-[:HAS_FN]-(v:Version)<-[:VERSION_OF]-(cc:Crate)
+  MATCH (s:Symbol {name: $name})<-[:IS]-(f:Fn)
+  WITH f LIMIT $copies
+  MATCH (f)<-[:HAS_FN]-(v:Version)<-[:VERSION_OF]-(cc:Crate)
   WITH f, v
   ORDER BY coalesce(cc.downloads, 0) DESC, coalesce(v.latest, false) DESC, v.version DESC
   LIMIT 1
-  MATCH (f)-[c:CALLS]->(cs:Symbol)-[:IN]->(t:Crate)
+  MATCH (f)-[c:CALLS]->(cs:Symbol)
+  WITH v, c, cs LIMIT $max
+  MATCH (cs)-[:IN]->(t:Crate)
   RETURN v.name AS crate, v.version AS version, t.name AS callee, t.downloads AS downloads, cs.name AS name,
          c.copies AS copies, COUNT { (cs)<-[:CALLS]-() } AS calls
   ORDER BY callee, calls DESC, name`;
 
-export const calleesOf = async (read, { name, crate = null, version = null }) => {
+export const calleesOf = async (read, int, { name, crate = null, version = null }) => {
   const started = Date.now();
-  let rows = await read(CALLEES, { name, crate, version });
-  if (!rows.length && version) rows = await read(CALLEES, { name, crate, version: null });
-  if (!rows.length) rows = await read(CALLEES_ANY, { name });
+  const bounds = { copies: int(CALLEE_COPIES), max: int(CALLEES_MAX + 1) };
+  let rows = await read(CALLEES, { name, crate, version, ...bounds });
+  if (!rows.length && version) rows = await read(CALLEES, { name, crate, version: null, ...bounds });
+  if (!rows.length) rows = await read(CALLEES_ANY, { name, ...bounds });
+  const truncated = rows.length > CALLEES_MAX;
+  if (truncated) rows = rows.slice(0, CALLEES_MAX);
   const byCrate = new Map();
   for (const r of rows) {
     if (!byCrate.has(r.callee)) byCrate.set(r.callee, { crate: r.callee, downloads: r.downloads ?? 0, functions: [] });
@@ -562,6 +589,6 @@ export const calleesOf = async (read, { name, crate = null, version = null }) =>
   return {
     from: rows.length ? { crate: rows[0].crate, version: rows[0].version } : null,
     callees,
-    meta: { crates: callees.length, functions: rows.length, elapsedMs: Date.now() - started },
+    meta: { crates: callees.length, functions: rows.length, truncated, elapsedMs: Date.now() - started },
   };
 };

@@ -9,6 +9,8 @@ import {
   HistoryStrip,
   LoadMore,
   pct,
+  PoolSelect,
+  poolNote,
   RowsSelect,
   ScopeSelect,
   SortHeaders,
@@ -17,6 +19,7 @@ import {
   useCrateHistory,
   useDebounced,
   useLeaderboard,
+  versionCount,
   useSort,
   useStats,
   type Column,
@@ -115,7 +118,7 @@ function DiffHistory({ name, versions, selected, onPick }: { name: string; versi
       }}
       head={
         <>
-          <b>{name}</b> across {versions.length.toLocaleString()} version{versions.length === 1 ? '' : 's'}
+          <b>{name}</b> across {versionCount(versions.length)}
           <span className="muted">
             {' '}
             · {scanned.length.toLocaleString()} scanned · <span style={{ color: COLOR_ADDED }}>+{fmt(totalAdded)}</span> /{' '}
@@ -182,13 +185,14 @@ export function DiffsView({ busy, onBusy, onError, onOpenCrate }: Props) {
   const [firsts, setFirsts] = useState<DiffFirsts>('exclude');
   const [approximate, setApproximate] = useState<UnsafeTri>('any');
   const [minChurn, setMinChurn] = useState(0);
-  const [limit, setLimit] = useState(100);
+  const [limit, setLimit] = useState(50);
+  const [pool, setPool] = useState('');
   const [expanded, setExpanded] = useState<string | null>(null);
   const [files, setFiles] = useState<Record<string, DiffVersion | 'loading'>>({});
   const [picked, setPicked] = useState<Record<string, string>>({});
 
   const stats = useStats<DiffStats>(api.diffStats, scope, onError);
-  const query = useMemo(() => ({ scope, sort, desc, q: qDebounced, firsts, approximate, minChurn, limit }), [scope, sort, desc, qDebounced, firsts, approximate, minChurn, limit]);
+  const query = useMemo(() => ({ scope, pool, sort, desc, q: qDebounced, firsts, approximate, minChurn, limit }), [scope, pool, sort, desc, qDebounced, firsts, approximate, minChurn, limit]);
   const board = useLeaderboard<DiffRow, typeof query>(api.diffTop, query, onBusy, onError);
   const { history, ensure } = useCrateHistory<DiffRow>(api.diffCrate, onError);
 
@@ -290,6 +294,7 @@ export function DiffsView({ busy, onBusy, onError, onOpenCrate }: Props) {
 
       <div className="unsafe-controls">
         <ScopeSelect scope={scope} onChange={setScope} />
+        <PoolSelect value={pool} scope={scope} onChange={setPool} />
         <NameFilter value={q} onChange={setQ} />
         <label className="opt" title="A crate's first version is compared against nothing, so every line counts as added">
           first versions
@@ -307,7 +312,7 @@ export function DiffsView({ busy, onBusy, onError, onOpenCrate }: Props) {
         <RowsSelect value={limit} onChange={setLimit} />
         <span className="spacer" />
         <span className="muted small">
-          {board.rows.length.toLocaleString()} rows{board.hasMore ? '+' : ''} · {board.elapsed.toLocaleString()} ms
+          {board.rows.length.toLocaleString()} rows{board.hasMore ? '+' : ''} {poolNote(board.pool, qDebounced)} · {board.elapsed.toLocaleString()} ms
         </span>
         <button onClick={copy} disabled={!board.rows.length} title="Copy the shown rows as tab-separated text">
           Copy TSV
@@ -386,7 +391,7 @@ export function DiffsView({ busy, onBusy, onError, onOpenCrate }: Props) {
           </tbody>
         </table>
         {board.rows.length === 0 && !busy && (
-          <p className="muted pad">{stats && stats.scanned === 0 ? 'Nothing diffed yet: run painter generate-metadata --job diff.' : 'No versions match the filters.'}</p>
+          <p className="muted pad">{stats && stats.scanned === 0 ? 'Nothing diffed yet: run painter generate-metadata --job diff.' : board.pool ? `No versions match the filters ${poolNote(board.pool, qDebounced)}; widen “among” to look further.` : 'No versions match the filters.'}</p>
         )}
         <LoadMore hasMore={board.hasMore} busy={busy} limit={limit} onClick={board.loadMore} />
       </div>
