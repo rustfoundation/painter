@@ -148,7 +148,8 @@ how many functions are called from other crates and the Callers view lists who. 
 returns raw relationships and merges nodes, relationships, and paths into the canvas.
 
 **Deps**: one crate's dependency tree, root on top and one row per hop (layered layout, not force).
-By default it follows the root's current version (`Crate.default_version`, else `Version.latest`)
+By default it follows the root's current version (`Crate.default_version`, or `Version.latest` when
+that is unset or older than a stable release published since the last registry import)
 and its required normal dependencies, two hops deep, at most 150 crates. Toolbar toggles add
 optional (drawn fainter), build (orange), and dev (purple) edges; "any version" switches to the
 Map's crate-level `LOD_DEP` edges (width = versions declaring it); "dependents" walks `LOD_DEP`
