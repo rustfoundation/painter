@@ -3,13 +3,17 @@
 #       -v /storage/crates/index:/data/index -v /storage/crates/crates:/data/crates:ro \
 #       -v "$PWD/sources":/data/sources -v "$PWD/bytecodes":/data/bytecodes \
 #       -v painter-cargo-registry:/usr/local/cargo/registry \
-#       painter compile-all --toolchain 1.96.1 --only serde \
-#       -s /data/sources -c /data/crates -b /data/bytecodes
+#       painter compile-all --toolchain 1.96.1 --toolchain 1.98.0 --allow-unstable --bins \
+#       --only serde -s /data/sources -c /data/crates -b /data/bytecodes
+#
+# --toolchain repeats as a fallback list: 1.96.1 first keeps earlier results reproducible, 1.98.0
+# builds crates whose dependencies need a newer rustc, and --allow-unstable retries 1.98.0 with
+# RUSTC_BOOTSTRAP=1 for crates that use nightly features. --bins also builds bin targets.
 #
 # Limits cannot live in an image; Rust's available_parallelism honors --cpus (nproc does not).
 # --network host reaches the host neo4j at bolt://127.0.0.1:7687. Outputs are root-owned.
 # Toolchain bitcode must be readable by LLVM 22 (what painter links): no toolchain that ships
-# a newer LLVM (stable 1.99 ships LLVM 23).
+# a newer LLVM. 1.98.0 is the last stable on LLVM 22 (1.99 ships LLVM 23).
 
 ARG DEBIAN_CODENAME=bookworm
 ARG LLVM_VERSION=22
@@ -45,7 +49,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && install -D target/release/painter /out/bin/painter
 
 FROM debian:${DEBIAN_CODENAME}-slim
-ARG PAINTER_TOOLCHAINS="1.67 1.96.1"
+ARG PAINTER_TOOLCHAINS="1.67 1.96.1 1.98.0"
 
 # Compiled crates run their own build scripts and probe for -sys dev packages.
 RUN set -eux; \

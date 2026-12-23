@@ -58,32 +58,141 @@ pub const STAGING_DIR: &str = ".painter-staging";
 /// not match workspace members, so the analyzed crate keeps the release profile.
 pub const DEPS_OPT_LEVEL: &str = r#"profile.release.package."*".opt-level=0"#;
 
-/// # Panics
-/// If `cargo` cannot be spawned.
-///
-/// # Errors
-/// `Error::CompileFailed` with the tail of stderr if the build fails.
-pub fn compile_crate<PS: AsRef<Path>, PC: AsRef<Path>>(
-    name: &str,
-    version: &str,
-    src_path: PS,
-    bc_root: PC,
+pub const DEFAULT_TOOLCHAIN: &str = "1.67";
+
+/// How one crate is built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildOptions {
+    /// rustup toolchains, tried in order until one builds the crate. Every one must ship an LLVM
+    /// that the linked `llvm-ir` can read.
+    pub toolchains: Vec<String>,
+    /// Also build every `bin` target, in addition to the library when there is one.
+    pub bins: bool,
+    /// When every toolchain fails, retry the last one with `RUSTC_BOOTSTRAP=1`, which lets a
+    /// stable compiler accept `#![feature(..)]`.
+    pub allow_unstable: bool,
+}
+
+impl Default for BuildOptions {
+    fn default() -> Self {
+        Self {
+            toolchains: vec![DEFAULT_TOOLCHAIN.to_string()],
+            bins: false,
+            allow_unstable: false,
+        }
+    }
+}
+
+impl BuildOptions {
+    #[must_use]
+    pub fn with_toolchain(toolchain: impl Into<String>) -> Self {
+        Self {
+            toolchains: vec![toolchain.into()],
+            ..Self::default()
+        }
+    }
+
+    /// `(toolchain, unstable)` in the order they are tried.
+    fn attempts(&self) -> Vec<(&str, bool)> {
+        let mut attempts: Vec<(&str, bool)> = self
+            .toolchains
+            .iter()
+            .map(|t| (t.as_str(), false))
+            .collect();
+        if self.allow_unstable
+            && let Some(last) = self.toolchains.last()
+        {
+            attempts.push((last.as_str(), true));
+        }
+        attempts
+    }
+}
+
+/// The targets of the package at the root of a source tree.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Targets {
+    lib: bool,
+    bins: Vec<String>,
+}
+
+const LIB_KINDS: [&str; 6] = ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"];
+
+/// Reads the `cargo metadata --no-deps` document. `None` if it has no package.
+fn parse_targets(metadata: &[u8], src_path: &Path) -> Option<Targets> {
+    let doc: serde_json::Value = serde_json::from_slice(metadata).ok()?;
+    let packages = doc.get("packages")?.as_array()?;
+    let manifest = src_path.join("Cargo.toml");
+    let manifest = manifest.canonicalize().unwrap_or(manifest);
+    // A tarball that is its own workspace root may list members; the root package is ours.
+    let package = packages
+        .iter()
+        .find(|p| {
+            p.get("manifest_path")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|m| Path::new(m) == manifest)
+        })
+        .or_else(|| packages.first())?;
+
+    let mut targets = Targets::default();
+    for t in package.get("targets")?.as_array()? {
+        let kinds: Vec<&str> = t
+            .get("kind")
+            .and_then(serde_json::Value::as_array)
+            .map_or_default(|k| k.iter().filter_map(serde_json::Value::as_str).collect());
+        if kinds.iter().any(|k| LIB_KINDS.contains(k)) {
+            targets.lib = true;
+        } else if kinds.contains(&"bin")
+            && let Some(name) = t.get("name").and_then(serde_json::Value::as_str)
+        {
+            targets.bins.push(name.to_string());
+        }
+    }
+    Some(targets)
+}
+
+fn cargo(toolchain: &str, unstable: bool, src_path: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.arg(format!("+{toolchain}")).current_dir(src_path);
+    if unstable {
+        cmd.env("RUSTC_BOOTSTRAP", "1");
+    }
+    cmd
+}
+
+/// `None` when cargo cannot describe the package; the build then reports why.
+fn discover_targets(toolchain: &str, unstable: bool, src_path: &Path) -> Option<Targets> {
+    let output = cargo(toolchain, unstable, src_path)
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_targets(&output.stdout, src_path)
+}
+
+// rustc output for a broken crate can run to megabytes.
+fn stderr_tail(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let tail: Vec<&str> = stderr.lines().rev().take(40).collect();
+    let tail: Vec<&str> = tail.into_iter().rev().collect();
+    tail.join("\n")
+}
+
+/// Builds one target (`["--lib"]` or `["--bin", name]`) and copies the bitcode it emitted into
+/// `staging`. Returns how many files were copied.
+fn build_target(
     toolchain: &str,
-) -> Result<(), Error> {
-    let fullname = format!("{name}-{version}");
-    let output_dir = bc_root.as_ref().join(&fullname);
-
-    log::info!("Compiling: {} @ {}", fullname, output_dir.display());
-
+    unstable: bool,
+    src_path: &Path,
+    target: &[&str],
+    staging: &Path,
+) -> Result<usize, Error> {
     // LTO off: less cross-crate inlining keeps more call edges visible.
-    let output = std::process::Command::new("cargo")
-        .arg(format!("+{toolchain}"))
+    let output = cargo(toolchain, unstable, src_path)
+        .args(["--config", DEPS_OPT_LEVEL, "rustc", "--release"])
+        .args(target)
         .args([
-            "--config",
-            DEPS_OPT_LEVEL,
-            "rustc",
-            "--release",
-            "--lib",
             "--",
             "-g",
             "--emit=llvm-bc",
@@ -92,57 +201,156 @@ pub fn compile_crate<PS: AsRef<Path>, PC: AsRef<Path>>(
             // Old crates `#![deny(...)]` lints that newer compilers now fire.
             "--cap-lints=warn",
         ])
-        .current_dir(src_path.as_ref())
         .output()
         .unwrap();
 
-    log::trace!("Compiled: {fullname} with result: {output:?}");
+    log::trace!(
+        "built {target:?} in {} with result: {output:?}",
+        src_path.display()
+    );
 
-    if output.status.success() {
+    if !output.status.success() {
+        return Err(Error::CompileFailed(stderr_tail(&output)));
+    }
+
+    // Bitcode from an earlier target of the same attempt is copied again under the same name.
+    let mut copied = 0usize;
+    for e in WalkDir::new(src_path)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "bc"))
+    {
+        let dest = staging.join(e.file_name());
+        if !dest.exists() {
+            copied += 1;
+        }
+        std::fs::copy(e.path(), dest)?;
+    }
+    Ok(copied)
+}
+
+/// One attempt with one toolchain: the library, then (with `bins`) every bin target. A crate with
+/// a library fails only if the library fails; a bin-only crate needs at least one bin to build.
+fn build_attempt(
+    fullname: &str,
+    toolchain: &str,
+    unstable: bool,
+    bins: bool,
+    src_path: &Path,
+    staging: &Path,
+) -> Result<usize, Error> {
+    let targets = if bins {
+        discover_targets(toolchain, unstable, src_path)
+    } else {
+        None
+    };
+    // Without a target list, `--lib` either builds or makes cargo say what is wrong.
+    let Some(targets) = targets.filter(|t| t.lib || !t.bins.is_empty()) else {
+        return build_target(toolchain, unstable, src_path, &["--lib"], staging);
+    };
+
+    let mut copied = 0usize;
+    if targets.lib {
+        copied += build_target(toolchain, unstable, src_path, &["--lib"], staging)?;
+    }
+
+    let mut built_bins = 0usize;
+    let mut last_error = None;
+    for bin in &targets.bins {
+        match build_target(toolchain, unstable, src_path, &["--bin", bin], staging) {
+            Ok(n) => {
+                copied += n;
+                built_bins += 1;
+            }
+            Err(e) => {
+                log::warn!("{fullname}: bin target {bin} failed with {toolchain}: {e}");
+                last_error = Some(e);
+            }
+        }
+    }
+
+    match last_error {
+        Some(e) if !targets.lib && built_bins == 0 => Err(e),
+        _ => Ok(copied),
+    }
+}
+
+/// Builds the crate with the first toolchain of `opts` that works and moves its bitcode to
+/// `<bc_root>/<name>-<version>`.
+///
+/// # Panics
+/// If `cargo` cannot be spawned, or `opts.toolchains` is empty.
+///
+/// # Errors
+/// `Error::CompileFailed` with the tail of stderr of the last attempt if every attempt fails.
+pub fn compile_crate<PS: AsRef<Path>, PC: AsRef<Path>>(
+    name: &str,
+    version: &str,
+    src_path: PS,
+    bc_root: PC,
+    opts: &BuildOptions,
+) -> Result<(), Error> {
+    let fullname = format!("{name}-{version}");
+    let src_path = src_path.as_ref();
+    let output_dir = bc_root.as_ref().join(&fullname);
+    let staging = bc_root.as_ref().join(STAGING_DIR).join(&fullname);
+    let attempts = opts.attempts();
+    assert!(!attempts.is_empty(), "no toolchain to compile with");
+
+    log::info!("Compiling: {} @ {}", fullname, output_dir.display());
+
+    let mut failure = None;
+    for (toolchain, unstable) in attempts {
         // Stage then rename so a `<name>-<version>` dir is always complete: an interrupted copy
         // must not look finished to update-only or a concurrent exporter.
-        let staging = bc_root.as_ref().join(STAGING_DIR).join(&fullname);
         if staging.exists() {
             std::fs::remove_dir_all(&staging)?;
         }
         std::fs::create_dir_all(&staging)?;
 
-        let mut copied = 0usize;
-        for e in WalkDir::new(src_path.as_ref())
-            .into_iter()
-            .filter_map(Result::ok)
-            .filter(|e| e.path().extension().is_some_and(|x| x == "bc"))
-        {
-            std::fs::copy(e.path(), staging.join(e.file_name()))?;
-            copied += 1;
-        }
+        let label = if unstable {
+            format!("{toolchain} with unstable features")
+        } else {
+            toolchain.to_string()
+        };
+        let result = build_attempt(
+            &fullname, toolchain, unstable, opts.bins, src_path, &staging,
+        );
+        let cleaned = clean(src_path, toolchain);
 
-        if output_dir.exists() {
-            std::fs::remove_dir_all(&output_dir)?;
+        match result {
+            Ok(copied) => {
+                if output_dir.exists() {
+                    std::fs::remove_dir_all(&output_dir)?;
+                }
+                std::fs::rename(&staging, &output_dir)?;
+                log::info!("Compiled: {fullname}, {copied} bitcode file(s)");
+                log::info!("{fullname}: built with toolchain {label}");
+                return cleaned;
+            }
+            Err(e) => {
+                if let Err(e) = cleaned {
+                    log::warn!("{fullname}: clean after failed compile also failed: {e}");
+                }
+                log::info!("{fullname}: toolchain {label} failed");
+                std::fs::remove_dir_all(&staging)?;
+                failure = Some(match e {
+                    Error::CompileFailed(tail) => {
+                        Error::CompileFailed(format!("[toolchain {label}]\n{tail}"))
+                    }
+                    other => other,
+                });
+            }
         }
-        std::fs::rename(&staging, &output_dir)?;
-        log::info!("Compiled: {fullname}, {copied} bitcode file(s)");
-
-        clean(src_path.as_ref(), toolchain)?;
-    } else {
-        if let Err(e) = clean(src_path.as_ref(), toolchain) {
-            log::warn!("{fullname}: clean after failed compile also failed: {e}");
-        }
-
-        // rustc output for a broken crate can run to megabytes.
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let tail: Vec<&str> = stderr.lines().rev().take(40).collect();
-        let tail: Vec<&str> = tail.into_iter().rev().collect();
-        return Err(Error::CompileFailed(tail.join("\n")));
     }
 
-    Ok(())
+    Err(failure.expect("at least one attempt ran"))
 }
 
 #[derive(Debug, Clone)]
 pub struct CompileOptions {
     pub update_only: bool,
-    pub toolchain: String,
+    pub build: BuildOptions,
     /// Bounds requests to external sources such as ecosyste.ms.
     pub rules_concurrency: usize,
     /// `None` is one per CPU. Each job is a `cargo` that may spawn more `rustc`s for dependencies.
@@ -153,14 +361,12 @@ impl Default for CompileOptions {
     fn default() -> Self {
         Self {
             update_only: true,
-            toolchain: DEFAULT_TOOLCHAIN.to_string(),
+            build: BuildOptions::default(),
             rules_concurrency: 16,
             jobs: None,
         }
     }
 }
-
-pub const DEFAULT_TOOLCHAIN: &str = "1.67";
 
 /// Failures are logged, not returned, so a bad crate never stops the sweep. The extraction is
 /// always purged so the sources root only holds in-flight crates.
@@ -197,7 +403,7 @@ fn compile_version(
         }
     };
 
-    if let Err(e) = compile_crate(name, version, &src_path, bc_root, &opts.toolchain) {
+    if let Err(e) = compile_crate(name, version, &src_path, bc_root, &opts.build) {
         log::error!("{fullname} failed: {e}");
     }
     purge(&entry);
@@ -362,7 +568,9 @@ mod tests {
     fn default_options() {
         let o = CompileOptions::default();
         assert!(o.update_only);
-        assert_eq!(o.toolchain, DEFAULT_TOOLCHAIN);
+        assert_eq!(o.build.toolchains, [DEFAULT_TOOLCHAIN]);
+        assert!(!o.build.bins);
+        assert!(!o.build.allow_unstable);
         assert_eq!(o.rules_concurrency, 16);
         assert_eq!(o.jobs, None);
     }
@@ -388,7 +596,7 @@ mod tests {
 
         let fs = Mutex::new(CrateFs::new(CrateFsConfig::with_paths(&crates, &sources)).unwrap());
         let opts = CompileOptions {
-            toolchain: test_toolchain(),
+            build: BuildOptions::with_toolchain(test_toolchain()),
             ..CompileOptions::default()
         };
         compile_version("painter_fixture", "0.1.0", &fs, &bc_root, &opts);
@@ -416,7 +624,7 @@ mod tests {
             "0.1.0",
             &src,
             &bc_root,
-            &test_toolchain(),
+            &BuildOptions::with_toolchain(test_toolchain()),
         )
         .unwrap();
 
@@ -451,12 +659,169 @@ mod tests {
         std::fs::write(src.join("src/lib.rs"), "pub fn nope() -> u32 { \"str\" }\n").unwrap();
         let bc_root = tmp.path().join("bc");
 
-        let err = compile_crate("broken", "0.1.0", &src, &bc_root, &test_toolchain()).unwrap_err();
+        let err = compile_crate(
+            "broken",
+            "0.1.0",
+            &src,
+            &bc_root,
+            &BuildOptions::with_toolchain(test_toolchain()),
+        )
+        .unwrap_err();
         assert!(matches!(err, Error::CompileFailed(_)), "{err}");
         assert!(
             !bc_root.join("broken-0.1.0").exists(),
             "no output dir on failure"
         );
+    }
+
+    fn bitcode_count(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "bc"))
+            .count()
+    }
+
+    fn write_main(src: &Path, lib: Option<&str>) {
+        let body = match lib {
+            Some(lib) => format!("fn main() {{ println!(\"{{}}\", {lib}::caller(2)); }}\n"),
+            None => "#[inline(never)]\nfn helper(x: u32) -> u32 { x.wrapping_mul(7) }\n\
+                     fn main() { println!(\"{}\", helper(std::env::args().count() as u32)); }\n"
+                .to_string(),
+        };
+        std::fs::write(src.join("src/main.rs"), body).unwrap();
+    }
+
+    #[test]
+    fn attempts_follow_toolchain_order_then_unstable() {
+        let mut o = BuildOptions {
+            toolchains: vec!["a".into(), "b".into()],
+            ..BuildOptions::default()
+        };
+        assert_eq!(o.attempts(), [("a", false), ("b", false)]);
+        o.allow_unstable = true;
+        assert_eq!(o.attempts(), [("a", false), ("b", false), ("b", true)]);
+    }
+
+    #[test]
+    fn parse_targets_reads_lib_and_bins() {
+        let doc = br#"{"packages":[{"manifest_path":"/x/Cargo.toml","targets":[
+            {"kind":["proc-macro"],"name":"m"},
+            {"kind":["bin"],"name":"tool"},
+            {"kind":["example"],"name":"ex"},
+            {"kind":["custom-build"],"name":"build-script-build"}]}]}"#;
+        assert_eq!(
+            parse_targets(doc, Path::new("/x")),
+            Some(Targets {
+                lib: true,
+                bins: vec!["tool".to_string()]
+            })
+        );
+        assert_eq!(parse_targets(br#"{"packages":[]}"#, Path::new("/x")), None);
+        assert_eq!(parse_targets(b"not json", Path::new("/x")), None);
+    }
+
+    #[test]
+    fn bins_are_built_as_well_as_the_lib() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = write_fixture_crate(tmp.path(), "painter_fixture", "0.1.0");
+        write_main(&src, Some("painter_fixture"));
+        let bc_root = tmp.path().join("bc");
+        let out = bc_root.join("painter_fixture-0.1.0");
+
+        let lib_only = BuildOptions::with_toolchain(test_toolchain());
+        compile_crate("painter_fixture", "0.1.0", &src, &bc_root, &lib_only).unwrap();
+        assert_eq!(bitcode_count(&out), 1);
+
+        let with_bins = BuildOptions {
+            bins: true,
+            ..lib_only
+        };
+        compile_crate("painter_fixture", "0.1.0", &src, &bc_root, &with_bins).unwrap();
+        assert_eq!(bitcode_count(&out), 2);
+        let calls = crate::analysis::extract_calls(&out).unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|(src, dst)| src.contains("main") && dst.contains("painter_fixture::caller")),
+            "bin -> lib edge missing from {calls:?}"
+        );
+    }
+
+    #[test]
+    fn bin_only_crate_needs_the_bins_option() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("bin_fixture-0.1.0");
+        std::fs::create_dir_all(src.join("src")).unwrap();
+        std::fs::write(
+            src.join("Cargo.toml"),
+            "[package]\nname = \"bin_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        write_main(&src, None);
+        let bc_root = tmp.path().join("bc");
+
+        let lib_only = BuildOptions::with_toolchain(test_toolchain());
+        let err = compile_crate("bin_fixture", "0.1.0", &src, &bc_root, &lib_only).unwrap_err();
+        assert!(err.to_string().contains("no library targets"), "{err}");
+
+        let with_bins = BuildOptions {
+            bins: true,
+            ..lib_only
+        };
+        compile_crate("bin_fixture", "0.1.0", &src, &bc_root, &with_bins).unwrap();
+        assert_eq!(bitcode_count(&bc_root.join("bin_fixture-0.1.0")), 1);
+    }
+
+    #[test]
+    fn a_broken_bin_does_not_fail_a_crate_with_a_lib() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = write_fixture_crate(tmp.path(), "painter_fixture", "0.1.0");
+        std::fs::write(src.join("src/main.rs"), "fn main() { nope() }\n").unwrap();
+        let bc_root = tmp.path().join("bc");
+        let opts = BuildOptions {
+            bins: true,
+            ..BuildOptions::with_toolchain(test_toolchain())
+        };
+        compile_crate("painter_fixture", "0.1.0", &src, &bc_root, &opts).unwrap();
+        assert_eq!(bitcode_count(&bc_root.join("painter_fixture-0.1.0")), 1);
+    }
+
+    #[test]
+    fn falls_back_to_the_next_toolchain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = write_fixture_crate(tmp.path(), "painter_fixture", "0.1.0");
+        let bc_root = tmp.path().join("bc");
+        let opts = BuildOptions {
+            toolchains: vec!["painter-no-such-toolchain".to_string(), test_toolchain()],
+            ..BuildOptions::default()
+        };
+        compile_crate("painter_fixture", "0.1.0", &src, &bc_root, &opts).unwrap();
+        assert_eq!(bitcode_count(&bc_root.join("painter_fixture-0.1.0")), 1);
+    }
+
+    #[test]
+    fn unstable_features_need_allow_unstable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = write_fixture_crate(tmp.path(), "painter_fixture", "0.1.0");
+        let lib = std::fs::read_to_string(src.join("src/lib.rs")).unwrap();
+        std::fs::write(
+            src.join("src/lib.rs"),
+            format!("#![feature(negative_impls)]\n{lib}"),
+        )
+        .unwrap();
+        let bc_root = tmp.path().join("bc");
+
+        let stable = BuildOptions::with_toolchain(test_toolchain());
+        let err = compile_crate("painter_fixture", "0.1.0", &src, &bc_root, &stable).unwrap_err();
+        assert!(matches!(err, Error::CompileFailed(_)), "{err}");
+
+        let unstable = BuildOptions {
+            allow_unstable: true,
+            ..stable
+        };
+        compile_crate("painter_fixture", "0.1.0", &src, &bc_root, &unstable).unwrap();
+        assert_eq!(bitcode_count(&bc_root.join("painter_fixture-0.1.0")), 1);
     }
 
     #[test]
