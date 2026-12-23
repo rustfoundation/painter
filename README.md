@@ -26,7 +26,9 @@ into `INVOKES` edges).
 1. **Index import**: every version of every crate in the crates.io index becomes
    `Crate` / `Version` nodes with `VERSION_OF` and `DEPENDS_ON` edges.
 2. **Compile**: `cargo +<toolchain> rustc --release --lib -- -g --emit=llvm-bc -C lto=off --cap-lints=warn`
-   per crate, with default features.
+   per crate, with default features. `--toolchain` repeats as a fallback list (the first toolchain
+   that builds the crate wins), `--allow-unstable` retries the last one with `RUSTC_BOOTSTRAP=1`
+   for crates that use nightly features, and `--bins` also builds each `bin` target.
 3. **Export**: parse each crate's bitcode, demangle, drop std/core/alloc/runtime callees, and write
    the call graph. The callee crate is the first path segment of the demangled symbol.
 4. **Metadata**: `generate-metadata` reads each `.crate` and adds unsafe, build-script, native-code,

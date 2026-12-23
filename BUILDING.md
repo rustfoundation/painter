@@ -8,12 +8,20 @@
 # Toolchains
 
 Crates are compiled with the `--toolchain` toolchain, and its bitcode must be readable by the LLVM
-painter links against, so it must not ship a newer LLVM than 22. Rust 1.96.1 (LLVM 22) works; Rust
-1.99 (LLVM 23) does not, and `llvm-ir` prints `error: Invalid record` and exits on its bitcode.
+painter links against, so it must not ship a newer LLVM than 22. Rust 1.96.1 through 1.98.0
+(LLVM 22) work; Rust 1.99 (LLVM 23) does not, and `llvm-ir` prints `error: Invalid record` and exits
+on its bitcode.
+
+`--toolchain` can be given several times. Each crate is built with the first toolchain that works,
+so `--toolchain 1.96.1 --toolchain 1.98.0` only uses 1.98.0 for crates 1.96.1 cannot build. Adding
+`--allow-unstable` retries the last toolchain with `RUSTC_BOOTSTRAP=1` when all of them fail, which
+builds crates that use `#![feature(..)]` without a nightly compiler. `--bins` builds every `bin`
+target as well as the library; a crate with a library still succeeds if a bin fails to build.
 
 ```
 rustup toolchain install stable
 rustup toolchain install 1.96.1
+rustup toolchain install 1.98.0
 ```
 
 # LLVM

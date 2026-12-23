@@ -23,6 +23,32 @@ struct Args {
     command: Command,
 }
 
+/// How each crate is built. See [`compile::BuildOptions`].
+#[derive(clap::Args, Debug, Clone)]
+struct BuildArgs {
+    /// rustup toolchain to compile with (`cargo +<toolchain>`). Repeat it to fall back: each
+    /// crate is built with the first toolchain that works, in the order given.
+    #[arg(long, value_name = "TOOLCHAIN", default_values_t = [compile::DEFAULT_TOOLCHAIN.to_string()])]
+    toolchain: Vec<String>,
+    /// Also build every bin target, in addition to the library when the crate has one.
+    #[arg(long)]
+    bins: bool,
+    /// When every toolchain fails, retry the last one with `RUSTC_BOOTSTRAP=1` so crates that
+    /// use nightly features build on a stable compiler.
+    #[arg(long)]
+    allow_unstable: bool,
+}
+
+impl From<BuildArgs> for compile::BuildOptions {
+    fn from(args: BuildArgs) -> Self {
+        Self {
+            toolchains: args.toolchain,
+            bins: args.bins,
+            allow_unstable: args.allow_unstable,
+        }
+    }
+}
+
 /// Clap argument object for specifying the root paths to be used for this work session.
 /// See [`libpainter::Roots`] for the meaning of each directory.
 #[derive(clap::Args, Debug, Clone)]
@@ -165,9 +191,8 @@ enum Command {
         /// `.crate` filename in the compressed root.
         #[arg(value_name = "NAME-VERSION")]
         crate_fullname: String,
-        /// rustup toolchain to compile with (`cargo +<toolchain>`).
-        #[arg(long, default_value = compile::DEFAULT_TOOLCHAIN)]
-        toolchain: String,
+        #[command(flatten)]
+        build: BuildArgs,
         #[command(flatten)]
         roots: RootsArgs,
     },
@@ -176,9 +201,8 @@ enum Command {
         /// Skip crate versions that already have a bytecode directory.
         #[arg(long, short = 'u', default_value = "true")]
         update_only: bool,
-        /// rustup toolchain to compile with (`cargo +<toolchain>`).
-        #[arg(long, default_value = compile::DEFAULT_TOOLCHAIN)]
-        toolchain: String,
+        #[command(flatten)]
+        build: BuildArgs,
         /// Compile at most N crates at a time (default: one per CPU).
         #[arg(long, short = 'j', value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
         jobs: Option<u64>,
@@ -343,7 +367,7 @@ async fn main() -> Result<(), Error> {
         }
         Command::Compile {
             crate_fullname,
-            toolchain,
+            build,
             roots,
         } => {
             let roots = Roots::from(roots);
@@ -351,11 +375,17 @@ async fn main() -> Result<(), Error> {
             let mut fs = roots.crate_fs()?;
             let entry = libpainter::crate_fs::CrateEntry::new(&crate_fullname)?;
             let src_path = fs.open_entry(entry.clone())?.path().to_path_buf();
-            compile::compile_crate(entry.name(), entry.version(), src_path, bc_root, &toolchain)?;
+            compile::compile_crate(
+                entry.name(),
+                entry.version(),
+                src_path,
+                bc_root,
+                &build.into(),
+            )?;
         }
         Command::CompileAll {
             update_only,
-            toolchain,
+            build,
             jobs,
             rules,
             roots,
@@ -364,7 +394,7 @@ async fn main() -> Result<(), Error> {
             let bc_root = roots.bytecodes_root()?.clone();
             let opts = compile::CompileOptions {
                 update_only,
-                toolchain,
+                build: build.into(),
                 jobs: jobs.map(|j| usize::try_from(j).unwrap_or(usize::MAX)),
                 ..compile::CompileOptions::default()
             };
@@ -504,7 +534,7 @@ mod tests {
         );
         let Command::CompileAll {
             jobs,
-            toolchain,
+            build,
             update_only,
             ..
         } = args.command
@@ -512,18 +542,17 @@ mod tests {
             panic!("wrong command")
         };
         assert_eq!(jobs, Some(4));
-        assert_eq!(toolchain, "1.96.1");
+        assert_eq!(build.toolchain, ["1.96.1"]);
+        assert!(!build.bins);
+        assert!(!build.allow_unstable);
         assert!(update_only);
 
         let args = parse(&[&["compile-all"][..], &ROOTS].concat());
-        let Command::CompileAll {
-            jobs, toolchain, ..
-        } = args.command
-        else {
+        let Command::CompileAll { jobs, build, .. } = args.command else {
             panic!("wrong command")
         };
         assert_eq!(jobs, None);
-        assert_eq!(toolchain, compile::DEFAULT_TOOLCHAIN);
+        assert_eq!(build.toolchain, [compile::DEFAULT_TOOLCHAIN]);
 
         let zero = [&["compile-all", "-j", "0"][..], &ROOTS].concat();
         assert!(Args::try_parse_from(std::iter::once("painter").chain(zero)).is_err());
@@ -594,6 +623,37 @@ mod tests {
             file,
         ];
         assert!(Args::try_parse_from(std::iter::once("painter").chain(both)).is_err());
+    }
+
+    #[test]
+    fn build_flags_become_build_options() {
+        let args = parse(
+            &[
+                &[
+                    "compile",
+                    "serde-1.0.0",
+                    "--toolchain",
+                    "1.96.1",
+                    "--toolchain",
+                    "1.98.0",
+                    "--bins",
+                    "--allow-unstable",
+                ][..],
+                &ROOTS,
+            ]
+            .concat(),
+        );
+        let Command::Compile { build, .. } = args.command else {
+            panic!("wrong command")
+        };
+        assert_eq!(
+            compile::BuildOptions::from(build),
+            compile::BuildOptions {
+                toolchains: vec!["1.96.1".to_string(), "1.98.0".to_string()],
+                bins: true,
+                allow_unstable: true,
+            }
+        );
     }
 
     #[test]
