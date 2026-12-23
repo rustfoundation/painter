@@ -522,8 +522,7 @@ pub async fn run(
 
     let login = |id: Option<u32>| {
         id.and_then(|u| dump.users.get(&u))
-            .map(|u| u.login.clone())
-            .unwrap_or_default()
+            .map_or_default(|u| u.login.clone())
     };
     let crates: Vec<RegistryCrate> = crate_names
         .iter()
