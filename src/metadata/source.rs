@@ -107,8 +107,7 @@ impl SourceTree {
             .binary_search_by(|f| f.path.as_str().cmp("Cargo.toml"))
             .ok()
             .and_then(|i| files[i].text())
-            .map(Manifest::parse)
-            .unwrap_or_default();
+            .map_or_default(Manifest::parse);
         Ok(Self { files, manifest })
     }
 
