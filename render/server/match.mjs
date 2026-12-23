@@ -45,19 +45,20 @@ export const nameParams = (q) => {
 };
 
 /**
- * Binds `v` to crate `a`'s current version: crates.io's default version (registry job,
- * `Crate.default_version`; one seek on the (name, version) constraint) or, when that is unset or its
- * node has not been imported yet, the highest version (`Version.latest`, which needs a VERSION_OF
- * expansion over every version of the crate, ~1.5 ms per crate).
+ * Binds `v` to crate `a`'s current version: crates.io's default version (`Crate.default_version`), or the
+ * highest version (`Version.latest`) when that is unset, not imported yet, or older than a stable release.
+ * The registry job sets the default from a daily dump while versions arrive hourly, so a highest version
+ * with no `meta_registry` was published after the default was chosen. One the dump did know is left to
+ * crates.io's choice, which skips yanked versions and pre-releases.
  */
 export const CURRENT_VERSION = `
   CALL {
     WITH a
-    MATCH (v:Version {name: a.name, version: a.default_version}) RETURN v
-    UNION
-    WITH a
-    WITH a WHERE a.default_version IS NULL OR NOT EXISTS { (:Version {name: a.name, version: a.default_version}) }
-    MATCH (a)-[:VERSION_OF]->(v:Version {latest: true}) RETURN v
+    OPTIONAL MATCH (d:Version {name: a.name, version: a.default_version})
+    OPTIONAL MATCH (a)-[:VERSION_OF]->(n:Version {latest: true})
+    WITH CASE WHEN d IS NULL OR (n.semver_pre = '' AND n.meta_registry IS NULL) THEN n ELSE d END AS v
+    WHERE v IS NOT NULL
+    RETURN v LIMIT 1
   }`;
 
 /** Above this many crates a pattern filters the pool instead of anchoring on the names. */
